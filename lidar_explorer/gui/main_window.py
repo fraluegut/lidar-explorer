@@ -1,0 +1,530 @@
+"""Ventana principal: visor de mapa + panel de análisis."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtWebChannel import QWebChannel
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from .. import config
+from ..analysis.pipeline import AnalysisParams, Cancelled, Pipeline, load_project
+from ..geo import BBox
+
+WEB = Path(__file__).parent / "web"
+
+
+def file_url(p: str | Path) -> str:
+    return QUrl.fromLocalFile(str(Path(p).resolve())).toString()
+
+
+# --------------------------------------------------------------------- bridge
+class Bridge(QObject):
+    bboxSelected = Signal(float, float, float, float)
+    featureClicked = Signal(int)
+    pageReady = Signal()
+    message = Signal(str)
+
+    @Slot()
+    def ready(self):
+        self.pageReady.emit()
+
+    @Slot(float, float, float, float)
+    def onBBox(self, w, s, e, n):
+        self.bboxSelected.emit(w, s, e, n)
+
+    @Slot(int)
+    def onFeatureClicked(self, fid):
+        self.featureClicked.emit(fid)
+
+    @Slot(str)
+    def log(self, msg):
+        self.message.emit(msg)
+
+
+class Page(QWebEnginePage):
+    def javaScriptConsoleMessage(self, level, message, line, source):  # noqa: N802
+        if level == QWebEnginePage.JavaScriptConsoleMessageLevel.ErrorMessageLevel:
+            print(f"[js] {message} ({source}:{line})", file=sys.stderr)
+
+
+# --------------------------------------------------------------------- worker
+class Worker(QThread):
+    progress = Signal(str, float)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, bbox: BBox, params: AnalysisParams, out_root: str):
+        super().__init__()
+        self.bbox, self.params, self.out_root = bbox, params, out_root
+        self._cancel = False
+        self.pipeline: Pipeline | None = None
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            self.pipeline = Pipeline(self.bbox, self.params, self.out_root,
+                                     progress=lambda m, f: self.progress.emit(m, f),
+                                     cancel=lambda: self._cancel)
+            self.pipeline.run()
+            self.done.emit(load_project(self.pipeline.out))
+        except Cancelled:
+            self.failed.emit("Análisis cancelado")
+        except Exception as e:  # mostrar al usuario cualquier fallo de red/datos
+            import traceback
+
+            traceback.print_exc()
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+# --------------------------------------------------------------- main window
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("LiDAR Explorer — prospección remota")
+        self.resize(1500, 920)
+        self.settings = QSettings("lidar-explorer", "lidar-explorer")
+        self.bbox: BBox | None = None
+        self.worker: Worker | None = None
+        self.features: list[dict] = []
+
+        # mapa
+        self.view = QWebEngineView(self)
+        self.view.setPage(Page(self.view))
+        s = self.view.settings()
+        s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+        s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+        self.bridge = Bridge()
+        self.channel = QWebChannel(self.view.page())
+        self.channel.registerObject("bridge", self.bridge)
+        self.view.page().setWebChannel(self.channel)
+        self.bridge.pageReady.connect(self._on_page_ready)
+        self.bridge.bboxSelected.connect(self._on_bbox)
+        self.bridge.featureClicked.connect(self._select_feature_row)
+        self.bridge.message.connect(self.log)
+        self.view.load(QUrl.fromLocalFile(str(WEB / "map.html")))
+        self.setCentralWidget(self.view)
+
+        self._build_dock()
+        self._build_menu()
+        self.statusBar().showMessage("Selecciona una zona con «▭ Seleccionar zona»")
+
+    # ------------------------------------------------------------- UI build
+    def _build_menu(self):
+        m = self.menuBar().addMenu("&Archivo")
+        a = QAction("Abrir resultado anterior…", self, triggered=self.open_project)
+        m.addAction(a)
+        m.addAction(QAction("Cargar ráster local en el visor…", self, triggered=self.load_local_raster))
+        m.addAction(QAction("Añadir capa WMS personalizada…", self, triggered=self.add_custom_wms))
+        m.addSeparator()
+        m.addAction(QAction("Salir", self, triggered=self.close))
+        h = self.menuBar().addMenu("A&yuda")
+        h.addAction(QAction("Descargar LiDAR PNOA (CNIG)…", self, triggered=lambda: QDesktopServices.openUrl(
+            QUrl("https://centrodedescargas.cnig.es/CentroDescargas/lidar"))))
+        h.addAction(QAction("Fototeca digital IGN…", self, triggered=lambda: QDesktopServices.openUrl(
+            QUrl("https://fototeca.cnig.es/fototeca/"))))
+
+    def _build_dock(self):
+        dock = QDockWidget("Análisis", self)
+        dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
+                         | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
+        tabs = QTabWidget()
+        tabs.addTab(self._analysis_tab(), "Análisis")
+        tabs.addTab(self._candidates_tab(), "Candidatos")
+        self.tabs = tabs
+        dock.setWidget(tabs)
+        dock.setMinimumWidth(380)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+
+    def _analysis_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+
+        zone = QGroupBox("Zona")
+        zf = QFormLayout(zone)
+        self.lbl_bbox = QLabel("— sin seleccionar —")
+        self.lbl_bbox.setWordWrap(True)
+        self.ed_name = QLineEdit(placeholderText="nombre del análisis (opcional)")
+        btn_sel = QPushButton("▭ Seleccionar en el mapa")
+        btn_sel.clicked.connect(lambda: self.js("setSelectionMode(true)"))
+        btn_coords = QPushButton("Introducir coordenadas…")
+        btn_coords.clicked.connect(self._enter_bbox)
+        row = QHBoxLayout()
+        row.addWidget(btn_sel)
+        row.addWidget(btn_coords)
+        zf.addRow(row)
+        zf.addRow("BBox:", self.lbl_bbox)
+        zf.addRow("Nombre:", self.ed_name)
+        lay.addWidget(zone)
+
+        dem = QGroupBox("Modelo del terreno (LiDAR)")
+        df = QFormLayout(dem)
+        self.cb_dem = QComboBox()
+        for k, v in config.DEM_SOURCES.items():
+            self.cb_dem.addItem(v, k)
+        self.cb_dem.currentIndexChanged.connect(self._dem_source_changed)
+        self.files_list = QListWidget()
+        self.files_list.setMaximumHeight(70)
+        self.btn_files = QPushButton("Elegir ficheros…")
+        self.btn_files.clicked.connect(self._choose_files)
+        self.sp_res = QDoubleSpinBox(decimals=2, minimum=0, maximum=100, singleStep=0.5, value=0)
+        self.sp_res.setSpecialValueText("auto")
+        self.sp_res.setSuffix(" m")
+        df.addRow("Fuente:", self.cb_dem)
+        df.addRow(self.btn_files)
+        df.addRow(self.files_list)
+        df.addRow("Resolución:", self.sp_res)
+        lay.addWidget(dem)
+
+        par = QGroupBox("Parámetros de detección")
+        pf = QFormLayout(par)
+        self.sp_lrm = QDoubleSpinBox(minimum=2, maximum=200, value=15, suffix=" m")
+        self.sp_lrm.setToolTip("Radio del filtro del Modelo de Relieve Local: algo mayor que las estructuras buscadas")
+        self.sp_svf = QDoubleSpinBox(minimum=2, maximum=200, value=20, suffix=" m")
+        self.sp_dirs = QSpinBox(minimum=4, maximum=32, value=16)
+        self.sp_sigma = QDoubleSpinBox(minimum=0.5, maximum=6, value=2.0, singleStep=0.25, suffix=" σ")
+        self.sp_sigma.setToolTip("Menor = más sensible (más candidatos y más falsos positivos)")
+        self.sp_minarea = QDoubleSpinBox(minimum=1, maximum=100000, value=20, suffix=" m²")
+        self.sp_maxarea = QDoubleSpinBox(minimum=10, maximum=1e7, value=20000, suffix=" m²")
+        self.ck_rings = QCheckBox("Buscar recintos circulares (Hough)", checked=True)
+        pf.addRow("Radio LRM:", self.sp_lrm)
+        pf.addRow("Radio SVF/apertura:", self.sp_svf)
+        pf.addRow("Direcciones SVF:", self.sp_dirs)
+        pf.addRow("Sensibilidad:", self.sp_sigma)
+        pf.addRow("Área mín.:", self.sp_minarea)
+        pf.addRow("Área máx.:", self.sp_maxarea)
+        pf.addRow(self.ck_rings)
+        lay.addWidget(par)
+
+        hist = QGroupBox("Fotografía aérea histórica (comparación con PNOA actual)")
+        hl = QVBoxLayout(hist)
+        self.hist_list = QListWidget()
+        for o in config.OVERLAYS:
+            if o["kind"] == "ortho" and o["id"] != config.REFERENCE_ORTHO:
+                it = QListWidgetItem(o["name"])
+                it.setData(Qt.ItemDataRole.UserRole, o["id"])
+                it.setCheckState(Qt.CheckState.Checked if o["id"] in config.DEFAULT_HISTORIC
+                                 else Qt.CheckState.Unchecked)
+                self.hist_list.addItem(it)
+        self.hist_list.setMaximumHeight(130)
+        hl.addWidget(self.hist_list)
+        hf = QFormLayout()
+        self.sp_ortho = QDoubleSpinBox(minimum=0.25, maximum=10, value=1.0, singleStep=0.25, suffix=" m")
+        self.sp_change = QDoubleSpinBox(minimum=0.1, maximum=1, value=0.5, singleStep=0.05)
+        self.sp_change.setToolTip("Umbral de cambio (0.5 ≈ 3σ sobre el cambio típico de la zona)")
+        hf.addRow("Resolución ortos:", self.sp_ortho)
+        hf.addRow("Umbral cambio:", self.sp_change)
+        hl.addLayout(hf)
+        lay.addWidget(hist)
+
+        out = QHBoxLayout()
+        self.ed_out = QLineEdit(self.settings.value("out_dir", str(Path.home() / "LidarExplorer")))
+        b = QPushButton("…")
+        b.setMaximumWidth(30)
+        b.clicked.connect(self._choose_out)
+        out.addWidget(QLabel("Salida:"))
+        out.addWidget(self.ed_out)
+        out.addWidget(b)
+        lay.addLayout(out)
+
+        run = QHBoxLayout()
+        self.btn_run = QPushButton("▶ Analizar zona")
+        self.btn_run.setStyleSheet("font-weight:bold;padding:6px")
+        self.btn_run.clicked.connect(self.run_analysis)
+        self.btn_cancel = QPushButton("Cancelar", enabled=False)
+        self.btn_cancel.clicked.connect(lambda: self.worker and self.worker.cancel())
+        run.addWidget(self.btn_run)
+        run.addWidget(self.btn_cancel)
+        lay.addLayout(run)
+        self.progress = QProgressBar(maximum=1000)
+        lay.addWidget(self.progress)
+        self.logbox = QPlainTextEdit(readOnly=True)
+        self.logbox.setMaximumBlockCount(2000)
+        lay.addWidget(self.logbox, 1)
+        self._dem_source_changed()
+        return w
+
+    def _candidates_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        top = QHBoxLayout()
+        self.ed_filter = QLineEdit(placeholderText="filtrar (tipo, origen, apoyos…)")
+        self.ed_filter.textChanged.connect(self._fill_table)
+        self.sp_minscore = QDoubleSpinBox(minimum=0, maximum=5, value=0, singleStep=0.05, prefix="score ≥ ")
+        self.sp_minscore.valueChanged.connect(self._fill_table)
+        top.addWidget(self.ed_filter)
+        top.addWidget(self.sp_minscore)
+        lay.addLayout(top)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["#", "Tipo", "Origen", "Score", "Área m²", "Apoyos"])
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSortingEnabled(True)
+        self.table.itemSelectionChanged.connect(self._row_selected)
+        lay.addWidget(self.table)
+        bot = QHBoxLayout()
+        self.btn_folder = QPushButton("Abrir carpeta", enabled=False)
+        self.btn_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.project_dir)))
+        self.btn_report = QPushButton("Abrir informe", enabled=False)
+        self.btn_report.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(Path(self.project_dir) / "informe.html"))))
+        bot.addWidget(self.btn_folder)
+        bot.addWidget(self.btn_report)
+        lay.addLayout(bot)
+        lay.addWidget(QLabel("<small>Los candidatos son anomalías automáticas: requieren "
+                             "interpretación y verificación en campo.</small>"))
+        return w
+
+    # ------------------------------------------------------------- helpers
+    def js(self, code: str):
+        self.view.page().runJavaScript(code)
+
+    def log(self, msg: str):
+        self.logbox.appendPlainText(msg)
+
+    def _on_page_ready(self):
+        cat = {"basemaps": config.BASEMAPS, "overlays": config.OVERLAYS + self._custom_layers()}
+        self.js(f"initCatalog({json.dumps(cat)})")
+
+    def _on_bbox(self, w, s, e, n):
+        try:
+            self.bbox = BBox(w, s, e, n)
+        except ValueError as ex:
+            self.log(str(ex))
+            return
+        area = self.bbox.area_km2()
+        warn = "  ⚠ demasiado grande" if area > config.MAX_AREA_KM2 else ""
+        self.lbl_bbox.setText(f"{w:.5f}, {s:.5f}, {e:.5f}, {n:.5f}\n{area:.2f} km²{warn}")
+        self.statusBar().showMessage(f"Zona seleccionada: {area:.2f} km²")
+
+    def _enter_bbox(self):
+        txt, ok = QInputDialog.getText(self, "Zona", "oeste, sur, este, norte (grados WGS84):")
+        if not ok:
+            return
+        try:
+            w, s, e, n = (float(v) for v in txt.replace(";", ",").split(","))
+        except ValueError:
+            QMessageBox.warning(self, "Zona", "Formato: -2.45, 41.80, -2.43, 41.82")
+            return
+        self._on_bbox(w, s, e, n)
+        self.js(f"setBBox({w},{s},{e},{n},false)")
+
+    def _dem_source_changed(self):
+        src = self.cb_dem.currentData()
+        local = src in ("local_laz", "local_tif")
+        self.btn_files.setEnabled(local)
+        self.files_list.setEnabled(local)
+
+    def _choose_files(self):
+        src = self.cb_dem.currentData()
+        filt = "LiDAR (*.laz *.las)" if src == "local_laz" else "GeoTIFF (*.tif *.tiff)"
+        files, _ = QFileDialog.getOpenFileNames(self, "Ficheros", self.settings.value("data_dir", ""), filt)
+        if files:
+            self.settings.setValue("data_dir", str(Path(files[0]).parent))
+            self.files_list.clear()
+            self.files_list.addItems(files)
+
+    def _choose_out(self):
+        d = QFileDialog.getExistingDirectory(self, "Carpeta de resultados", self.ed_out.text())
+        if d:
+            self.ed_out.setText(d)
+
+    def _params(self) -> AnalysisParams:
+        hist = [self.hist_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.hist_list.count())
+                if self.hist_list.item(i).checkState() == Qt.CheckState.Checked]
+        return AnalysisParams(
+            dem_source=self.cb_dem.currentData(),
+            dem_files=[self.files_list.item(i).text() for i in range(self.files_list.count())],
+            dem_res=self.sp_res.value(), lrm_radius_m=self.sp_lrm.value(),
+            svf_radius_m=self.sp_svf.value(), svf_dirs=self.sp_dirs.value(),
+            sensitivity_sigma=self.sp_sigma.value(), min_area_m2=self.sp_minarea.value(),
+            max_area_m2=self.sp_maxarea.value(), detect_rings=self.ck_rings.isChecked(),
+            historic_layers=hist, ortho_res=self.sp_ortho.value(),
+            change_threshold=self.sp_change.value(), name=self.ed_name.text().strip(),
+        )
+
+    # ------------------------------------------------------------- analysis
+    def run_analysis(self):
+        if self.bbox is None:
+            QMessageBox.information(self, "Zona", "Primero selecciona una zona en el mapa.")
+            return
+        p = self._params()
+        if p.dem_source in ("local_laz", "local_tif") and not p.dem_files:
+            QMessageBox.information(self, "MDT", "Elige los ficheros locales.")
+            return
+        if self.bbox.area_km2() > config.MAX_AREA_KM2:
+            QMessageBox.warning(self, "Zona", f"Máximo {config.MAX_AREA_KM2} km² por análisis.")
+            return
+        self.settings.setValue("out_dir", self.ed_out.text())
+        self.logbox.clear()
+        self.btn_run.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.worker = Worker(self.bbox, p, self.ed_out.text())
+        self.worker.progress.connect(self._on_progress)
+        self.worker.done.connect(self._on_done)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.start()
+
+    def _on_progress(self, msg: str, frac: float):
+        self.log(msg)
+        self.progress.setValue(int(frac * 1000))
+        self.statusBar().showMessage(msg)
+
+    def _finish(self):
+        self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+
+    def _on_failed(self, msg: str):
+        self._finish()
+        self.log("✖ " + msg)
+        QMessageBox.warning(self, "Análisis", msg)
+
+    def _on_done(self, man: dict):
+        self._finish()
+        self.show_project(man)
+        self.tabs.setCurrentIndex(1)
+
+    def show_project(self, man: dict):
+        self.project_dir = man["folder"]
+        key = "r" + uuid.uuid4().hex[:6]
+        web = dict(man)
+        web["key"] = key
+        web["overlays"] = [dict(o, url=file_url(o["file"])) for o in man["overlays"]]
+        web.pop("log", None)
+        web.pop("params", None)
+        self.js(f"addProject({json.dumps(web)})")
+        self.features = man["features"]
+        self._fill_table()
+        self.btn_folder.setEnabled(True)
+        self.btn_report.setEnabled(True)
+        self.log(f"Resultados: {self.project_dir}")
+
+    def _fill_table(self):
+        flt = self.ed_filter.text().lower()
+        mins = self.sp_minscore.value()
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(0)
+        for f in self.features:
+            p = f["properties"]
+            txt = " ".join(str(v) for v in p.values()).lower()
+            if flt and flt not in txt:
+                continue
+            if p.get("score_total", 0) < mins:
+                continue
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            vals = [p.get("id"), p.get("tipo"), p.get("origen"), p.get("score_total"),
+                    p.get("area_m2"), p.get("apoyos", "")]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem()
+                it.setData(Qt.ItemDataRole.DisplayRole, v if isinstance(v, (int, float)) else str(v))
+                self.table.setItem(r, c, it)
+        self.table.setSortingEnabled(True)
+
+    def _row_selected(self):
+        rows = self.table.selectionModel().selectedRows()
+        if rows:
+            fid = self.table.item(rows[0].row(), 0).data(Qt.ItemDataRole.DisplayRole)
+            self.js(f"flyToFeature({int(fid)})")
+
+    def _select_feature_row(self, fid: int):
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).data(Qt.ItemDataRole.DisplayRole) == fid:
+                self.table.blockSignals(True)
+                self.table.selectRow(r)
+                self.table.blockSignals(False)
+                self.table.scrollToItem(self.table.item(r, 0))
+                break
+
+    # ------------------------------------------------------------- extras
+    def open_project(self):
+        d = QFileDialog.getExistingDirectory(self, "Carpeta de resultado", self.ed_out.text())
+        if not d:
+            return
+        try:
+            self.show_project(load_project(d))
+        except FileNotFoundError:
+            QMessageBox.warning(self, "Abrir", "La carpeta no contiene proyecto.json")
+
+    def load_local_raster(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Ráster", self.settings.value("data_dir", ""),
+                                           "GeoTIFF (*.tif *.tiff)")
+        if not f:
+            return
+        import tempfile
+
+        from ..geo import Raster
+        from ..render import colorize, write_web_overlay
+
+        r = Raster.load(f)
+        if r.data.ndim == 3 and r.data.shape[0] >= 3:
+            import numpy as np
+
+            rgb = r.data[:3].transpose(1, 2, 0).astype("float32")
+            lo, hi = np.percentile(rgb, [1, 99])
+            rgb = ((rgb - lo) / max(hi - lo, 1e-6)).clip(0, 1) * 255
+            rgba = np.dstack([rgb.astype("uint8"), np.full(rgb.shape[:2], 255, "uint8")])
+        else:
+            a = r.data if r.data.ndim == 2 else r.data[0]
+            a = a.astype("float32")
+            if r.nodata is not None:
+                a[a == r.nodata] = float("nan")
+            rgba = colorize(a, "gray")
+        png = Path(tempfile.gettempdir()) / f"lidarexp_{uuid.uuid4().hex[:8]}.png"
+        bounds = write_web_overlay(rgba, r.grid, png)
+        o = {"id": "loc_" + uuid.uuid4().hex[:6], "name": Path(f).name, "url": file_url(png), "bounds": bounds}
+        self.js(f"addLocalRaster({json.dumps(o)})")
+
+    def _custom_layers(self) -> list[dict]:
+        try:
+            return json.loads(self.settings.value("custom_layers", "[]"))
+        except Exception:
+            return []
+
+    def add_custom_wms(self):
+        url, ok = QInputDialog.getText(self, "WMS", "URL del servicio WMS:")
+        if not ok or not url.strip():
+            return
+        layer, ok = QInputDialog.getText(self, "WMS", "Nombre de la capa (LAYERS):")
+        if not ok or not layer.strip():
+            return
+        name, ok = QInputDialog.getText(self, "WMS", "Título a mostrar:", text=layer)
+        o = {"id": "cw_" + uuid.uuid4().hex[:6], "name": name or layer, "kind": "custom",
+             "group": "Capas personalizadas", "type": "wms", "url": url.strip(),
+             "layer": layer.strip(), "format": "image/png", "transparent": True, "custom": True}
+        layers = self._custom_layers() + [o]
+        self.settings.setValue("custom_layers", json.dumps(layers))
+        self.js(f"addCustomLayer({json.dumps(o)})")
+
+    def closeEvent(self, ev):  # noqa: N802
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(5000)
+        ev.accept()
+
+
+def main():
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--ignore-gpu-blocklist")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("LiDAR Explorer")
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())

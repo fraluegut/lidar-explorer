@@ -1,0 +1,11 @@
+ Mapa (Leaflet)  ──selección bbox──▶  Pipeline
+                                        │
+     ┌──────────────────────────────────┼─────────────────────────────┐
+     ▼                                  ▼                             ▼
+ MDT (IGN WCS / LAZ / GeoTIFF)   Ortofotos históricas (WMS)   Ortofoto actual (PNOA)
+     │                                  │                             │
+ sombreados, LRM, SVF,             realce de marcas  ◀── comparación (SSIM + corregistro)
+ apertura, VAT                          │                             │
+     │                                  └──────────┬──────────────────┘
+ anomalías + Hough                                 ▼
+     └────────────────▶  fusión de evidencias  ──▶ candidatos.geojson + capas + informe.html

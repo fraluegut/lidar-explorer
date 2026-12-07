@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>LiDAR Explorer</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<style>
+  html, body { height: 100%; margin: 0; font: 13px system-ui, sans-serif; }
+  #map { position: absolute; inset: 0; }
+  #panel {
+    position: absolute; top: 10px; right: 10px; z-index: 1000; width: 330px;
+    max-height: calc(100% - 40px); overflow: auto; background: rgba(255,255,255,.96);
+    border-radius: 6px; box-shadow: 0 1px 6px rgba(0,0,0,.35); padding: 6px 8px;
+  }
+  #panel.collapsed .body { display: none; }
+  #panel h3 { margin: 6px 0 2px; font-size: 12px; text-transform: uppercase; color: #555;
+              border-bottom: 1px solid #ddd; cursor: pointer; user-select: none; }
+  #panel h3.closed + .group { display: none; }
+  .row { display: grid; grid-template-columns: 18px 1fr 64px 18px; align-items: center;
+         gap: 4px; padding: 2px 0; }
+  .row label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row input[type=range] { width: 64px; }
+  .row .tools { grid-column: 2 / 5; display: none; gap: 4px; align-items: center; font-size: 11px; }
+  .row.open .tools { display: flex; }
+  .row .gear { cursor: pointer; color: #888; text-align: center; }
+  .row select { font-size: 11px; }
+  #topbar { position: absolute; top: 10px; left: 54px; z-index: 1000; display: flex; gap: 6px; }
+  #topbar input { width: 260px; padding: 5px 8px; border: 1px solid #aaa; border-radius: 4px; }
+  #topbar button, #panel button { padding: 4px 8px; border: 1px solid #999; border-radius: 4px;
+              background: #fff; cursor: pointer; }
+  #topbar button.on { background: #ffd54f; }
+  #coords { position: absolute; bottom: 18px; left: 8px; z-index: 1000; background: rgba(255,255,255,.85);
+            padding: 2px 6px; border-radius: 3px; font: 11px monospace; }
+  #swipe { position: absolute; top: 0; bottom: 0; width: 4px; margin-left: -2px; background: #fff;
+           box-shadow: 0 0 4px #000; z-index: 900; cursor: ew-resize; display: none; }
+  #swipe::after { content: "⇔"; position: absolute; top: 50%; left: -11px; width: 22px; height: 22px;
+           background: #fff; border-radius: 50%; text-align: center; line-height: 22px; box-shadow: 0 0 3px #000; }
+  .leaflet-container.selecting { cursor: crosshair; }
+  #results .feat { cursor: pointer; }
+  .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="swipe" title="Arrastra para comparar"></div>
+<div id="topbar">
+  <input id="search" placeholder="Buscar lugar o 'lat, lon'…">
+  <button id="btnSel" title="Dibuja un rectángulo sobre el mapa">▭ Seleccionar zona</button>
+</div>
+<div id="coords"></div>
+<div id="panel">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <b>Capas</b>
+    <span>
+      <button id="btnSwipeOff" title="Quitar cortinilla" style="display:none">✕ cortinilla</button>
+      <button id="btnCollapse">–</button>
+    </span>
+  </div>
+  <div class="body" id="layers"></div>
+</div>
+
+<script>
+"use strict";
+const map = L.map("map", { zoomControl: true, preferCanvas: true }).setView([40.2, -3.7], 6);
+let bridge = null;
+const state = { base: null, layers: {}, z: 400, swipeId: null, swipeX: 0.5, selecting: false,
+                selRect: null, features: {}, featLayer: null };
+
+// ------------------------------------------------------------------ util
+function py(name, ...args) { if (bridge && bridge[name]) bridge[name](...args); }
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else if (k === "html") e.innerHTML = v;
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k);
+  return e;
+}
+function groupBox(title, open = true) {
+  let g = document.querySelector(`.group[data-title="${CSS.escape(title)}"]`);
+  if (g) return g;
+  const h = el("h3", {}, title);
+  if (!open) h.classList.add("closed");
+  h.onclick = () => h.classList.toggle("closed");
+  g = el("div", { class: "group", "data-title": title });
+  document.getElementById("layers").append(h, g);
+  return g;
+}
+
+// --------------------------------------------------------------- layer rows
+function registerLayer(id, name, group, layer, opts = {}) {
+  if (state.layers[id]) removeLayer(id);
+  const pane = map.createPane("p_" + id);
+  pane.style.zIndex = opts.z || (state.z += 1);
+  if (opts.blend) pane.style.mixBlendMode = opts.blend;
+  const rec = { id, name, layer, pane, opacity: opts.opacity ?? 1, row: null };
+  state.layers[id] = rec;
+  const cb = el("input", { type: "checkbox" });
+  cb.checked = !!opts.visible;
+  cb.onchange = () => setVisible(id, cb.checked);
+  const op = el("input", { type: "range", min: 0, max: 100, value: Math.round(rec.opacity * 100) });
+  op.oninput = () => { rec.opacity = op.value / 100; pane.style.opacity = rec.opacity; };
+  pane.style.opacity = rec.opacity;
+  const blend = el("select", {});
+  for (const b of ["normal", "multiply", "screen", "overlay", "soft-light", "hard-light",
+                   "darken", "lighten", "difference", "luminosity"]) {
+    const o = el("option", { value: b }, b); if (b === (opts.blend || "normal")) o.selected = true; blend.append(o);
+  }
+  blend.onchange = () => { pane.style.mixBlendMode = blend.value; };
+  const up = el("button", { title: "Subir", onclick: () => { pane.style.zIndex = (state.z += 1); } }, "▲");
+  const sw = el("button", { title: "Comparar con cortinilla", onclick: () => setSwipe(id) }, "⇔");
+  const zoom = el("button", { title: "Zoom a la capa", onclick: () => opts.bounds && map.fitBounds(opts.bounds) }, "⌖");
+  const tools = el("div", { class: "tools" }, "fusión", blend, up, sw, opts.bounds ? zoom : "");
+  if (opts.removable) tools.append(el("button", { title: "Quitar", onclick: () => removeLayer(id) }, "🗑"));
+  const gear = el("span", { class: "gear", title: "Opciones" }, "⚙");
+  const row = el("div", { class: "row" }, cb, el("label", { title: name }, name), op, gear, tools);
+  gear.onclick = () => row.classList.toggle("open");
+  rec.row = row; rec.cb = cb;
+  groupBox(group, opts.groupOpen !== false).append(row);
+  if (opts.visible) setVisible(id, true);
+  return rec;
+}
+function setVisible(id, on) {
+  const r = state.layers[id]; if (!r) return;
+  r.cb.checked = on;
+  if (on) r.layer.addTo(map); else map.removeLayer(r.layer);
+}
+function removeLayer(id) {
+  const r = state.layers[id]; if (!r) return;
+  map.removeLayer(r.layer); r.row.remove(); delete state.layers[id];
+  if (state.swipeId === id) setSwipe(null);
+}
+
+// ------------------------------------------------------------------ swipe
+const swipeEl = document.getElementById("swipe");
+function setSwipe(id) {
+  if (state.swipeId && state.layers[state.swipeId]) state.layers[state.swipeId].pane.style.clip = "";
+  state.swipeId = id;
+  swipeEl.style.display = id ? "block" : "none";
+  document.getElementById("btnSwipeOff").style.display = id ? "inline" : "none";
+  if (id) setVisible(id, true);
+  updateSwipe();
+}
+function updateSwipe() {
+  if (!state.swipeId) return;
+  const r = state.layers[state.swipeId]; if (!r) return;
+  const size = map.getSize();
+  const x = size.x * state.swipeX;
+  swipeEl.style.left = x + "px";
+  const nw = map.containerPointToLayerPoint([0, 0]);
+  const se = map.containerPointToLayerPoint(size);
+  r.pane.style.clip = `rect(${nw.y}px, ${nw.x + x}px, ${se.y}px, ${nw.x}px)`;
+}
+swipeEl.addEventListener("mousedown", (e) => {
+  e.preventDefault(); map.dragging.disable();
+  const move = (ev) => {
+    const rect = map.getContainer().getBoundingClientRect();
+    state.swipeX = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)); updateSwipe();
+  };
+  const up = () => { document.removeEventListener("mousemove", move);
+                     document.removeEventListener("mouseup", up); map.dragging.enable(); };
+  document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
+});
+map.on("move zoom resize", updateSwipe);
+document.getElementById("btnSwipeOff").onclick = () => setSwipe(null);
+
+// ---------------------------------------------------------------- catalog
+window.initCatalog = function (cat) {
+  const g = groupBox("Mapa base");
+  cat.basemaps.forEach((b, i) => {
+    const lyr = L.tileLayer(b.url, { attribution: b.attribution, maxZoom: 21, maxNativeZoom: b.maxZoom,
+                                     subdomains: "abc" });
+    const rb = el("input", { type: "radio", name: "base" });
+    rb.onchange = () => { if (state.base) map.removeLayer(state.base); state.base = lyr.addTo(map); };
+    if (i === 0) { rb.checked = true; state.base = lyr.addTo(map); }
+    g.append(el("div", { class: "row" }, rb, el("label", {}, b.name)));
+  });
+  for (const o of cat.overlays) addCatalogOverlay(o);
+};
+function addCatalogOverlay(o) {
+  const group = o.group || ({ ortho: "Ortofotos históricas (IGN)", map: "Cartografía histórica",
+                              relief: "Relieve en línea" })[o.kind] || "Otras capas";
+  const lyr = o.type === "wms"
+    ? L.tileLayer.wms(o.url, { layers: o.layer, format: o.format || "image/png",
+                               transparent: !!o.transparent || o.format === "image/png",
+                               version: "1.1.1", maxZoom: 21, attribution: o.attribution || "IGN" ,
+                               pane: "p_" + o.id })
+    : L.tileLayer(o.url, { maxZoom: 21, attribution: o.attribution || "", pane: "p_" + o.id });
+  // el pane se crea en registerLayer; Leaflet solo lo usa al añadir la capa
+  registerLayer(o.id, o.name, group, lyr, { opacity: o.opacity ?? 1, removable: !!o.custom,
+                                           groupOpen: o.kind !== "map" });
+}
+window.addCustomLayer = addCatalogOverlay;
+
+// ----------------------------------------------------------- results
+const ORIGIN_COLORS = { "LiDAR": "#e53935" };
+function colorFor(p) {
+  if (p.origen === "LiDAR") return p.signo === "negativo" ? "#1e88e5" : (p.tipo || "").startsWith("anillo") ? "#8e24aa" : "#e53935";
+  return "#ff9800";
+}
+window.addProject = function (man) {
+  const group = "Resultado: " + (man.nombre || "zona") + " (" + man.creado.slice(0, 16).replace("T", " ") + ")";
+  for (const o of man.overlays) {
+    const lyr = L.imageOverlay(o.url, o.bounds, { pane: "p_" + man.key + "_" + o.id, interactive: false });
+    registerLayer(man.key + "_" + o.id, o.name, group, lyr,
+                  { opacity: o.opacity, visible: o.visible, blend: o.blend, bounds: o.bounds, removable: true });
+  }
+  if (man.features && man.features.length) {
+    const fl = L.geoJSON({ type: "FeatureCollection", features: man.features }, {
+      pane: "p_" + man.key + "_cands",
+      style: (f) => ({ color: colorFor(f.properties), weight: 2, fillOpacity: 0.08 }),
+      onEachFeature: (f, layer) => {
+        const p = f.properties;
+        state.features[p.id] = layer;
+        const rows = Object.entries(p).map(([k, v]) => `<tr><td><b>${k}</b></td><td>${v}</td></tr>`).join("");
+        layer.bindPopup(`<table style="font-size:12px">${rows}</table>`, { maxWidth: 360 });
+        layer.on("click", () => py("onFeatureClicked", p.id));
+      },
+    });
+    registerLayer(man.key + "_cands", `Candidatos (${man.features.length})`, group, fl,
+                  { visible: true, z: 650, removable: true });
+    state.featLayer = fl;
+  }
+  if (man.bbox) map.fitBounds([[man.bbox[1], man.bbox[0]], [man.bbox[3], man.bbox[2]]]);
+};
+window.flyToFeature = function (id) {
+  const l = state.features[id]; if (!l) return;
+  map.fitBounds(l.getBounds(), { maxZoom: 19, padding: [80, 80] }); l.openPopup();
+};
+window.addLocalRaster = function (o) {
+  const lyr = L.imageOverlay(o.url, o.bounds, { pane: "p_" + o.id });
+  registerLayer(o.id, o.name, "Rásteres locales", lyr, { visible: true, bounds: o.bounds, removable: true });
+  map.fitBounds(o.bounds);
+};
+
+// --------------------------------------------------------- selection
+const btnSel = document.getElementById("btnSel");
+let selStart = null;
+function setSelecting(on) {
+  state.selecting = on; btnSel.classList.toggle("on", on);
+  map.getContainer().classList.toggle("selecting", on);
+  if (on) map.dragging.disable(); else map.dragging.enable();
+}
+btnSel.onclick = () => setSelecting(!state.selecting);
+window.setSelectionMode = setSelecting;
+map.on("mousedown", (e) => { if (!state.selecting) return; selStart = e.latlng;
+  if (state.selRect) map.removeLayer(state.selRect);
+  state.selRect = L.rectangle([selStart, selStart], { color: "#ffeb3b", weight: 2, fillOpacity: 0.05, dashArray: "6 4" }).addTo(map); });
+map.on("mousemove", (e) => {
+  document.getElementById("coords").textContent = `${e.latlng.lat.toFixed(6)}, ${e.latlng.lng.toFixed(6)}  z${map.getZoom()}`;
+  if (state.selecting && selStart) state.selRect.setBounds([selStart, e.latlng]);
+});
+map.on("mouseup", (e) => {
+  if (!state.selecting || !selStart) return;
+  const b = L.latLngBounds(selStart, e.latlng); selStart = null; setSelecting(false);
+  if (b.getNorth() - b.getSouth() < 1e-5) return;
+  window.setBBox(b.getWest(), b.getSouth(), b.getEast(), b.getNorth(), true);
+});
+window.setBBox = function (w, s, e, n, notify) {
+  if (state.selRect) map.removeLayer(state.selRect);
+  state.selRect = L.rectangle([[s, w], [n, e]], { color: "#ffeb3b", weight: 2, fillOpacity: 0.05, dashArray: "6 4", interactive: false }).addTo(map);
+  if (notify) py("onBBox", w, s, e, n); else map.fitBounds([[s, w], [n, e]]);
+};
+
+// ------------------------------------------------------------ search
+document.getElementById("search").addEventListener("keydown", async (ev) => {
+  if (ev.key !== "Enter") return;
+  const q = ev.target.value.trim();
+  const m = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (m) { map.setView([+m[1], +m[2]], 16); return; }
+  try {
+    const r = await fetch("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent(q));
+    const j = await r.json();
+    if (j.length) { const b = j[0].boundingbox.map(Number); map.fitBounds([[b[0], b[2]], [b[1], b[3]]]); }
+    else py("log", "Sin resultados para: " + q);
+  } catch (e) { py("log", "Error de búsqueda: " + e); }
+});
+document.getElementById("btnCollapse").onclick = () => document.getElementById("panel").classList.toggle("collapsed");
+
+// ----------------------------------------------------------- bridge
+if (typeof qt !== "undefined") {
+  new QWebChannel(qt.webChannelTransport, (ch) => { bridge = ch.objects.bridge; py("ready"); });
+} else {
+  // modo navegador (pruebas): catálogo mínimo
+  window.initCatalog({ basemaps: [{ name: "OSM", url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", maxZoom: 19 }], overlays: [] });
+}
+</script>
+</body>
+</html>
