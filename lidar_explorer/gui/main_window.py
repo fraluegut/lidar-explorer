@@ -21,7 +21,8 @@ from PySide6.QtWidgets import (
 
 from .. import config
 from ..analysis.pipeline import AnalysisParams, Cancelled, Pipeline, load_project
-from ..geo import BBox
+from ..geo import BBox, utm_epsg
+from ..sources import laz_catalog
 
 WEB = Path(__file__).parent / "web"
 
@@ -36,6 +37,12 @@ class Bridge(QObject):
     featureClicked = Signal(int)
     pageReady = Signal()
     message = Signal(str)
+    imageExported = Signal(str, str)
+    projectCleared = Signal()
+
+    @Slot()
+    def onProjectCleared(self):
+        self.projectCleared.emit()
 
     @Slot()
     def ready(self):
@@ -53,11 +60,38 @@ class Bridge(QObject):
     def log(self, msg):
         self.message.emit(msg)
 
+    @Slot(str, str)
+    def saveImage(self, name, data_url):
+        self.imageExported.emit(name, data_url)
+
 
 class Page(QWebEnginePage):
     def javaScriptConsoleMessage(self, level, message, line, source):  # noqa: N802
         if level == QWebEnginePage.JavaScriptConsoleMessageLevel.ErrorMessageLevel:
             print(f"[js] {message} ({source}:{line})", file=sys.stderr)
+
+
+class FileDropList(QListWidget):
+    """Lista que acepta ficheros arrastrados desde el explorador."""
+
+    def __init__(self, on_drop):
+        super().__init__()
+        self._on_drop = on_drop
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, e):  # noqa: N802
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):  # noqa: N802
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):  # noqa: N802
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self._on_drop(paths)
+            e.acceptProposedAction()
 
 
 # --------------------------------------------------------------------- worker
@@ -93,8 +127,9 @@ class Worker(QThread):
 
 # --------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, open_dir: str | None = None):
         super().__init__()
+        self._pending_project = open_dir
         self.setWindowTitle("LiDAR Explorer — prospección remota")
         self.resize(1500, 920)
         self.settings = QSettings("lidar-explorer", "lidar-explorer")
@@ -116,6 +151,8 @@ class MainWindow(QMainWindow):
         self.bridge.bboxSelected.connect(self._on_bbox)
         self.bridge.featureClicked.connect(self._select_feature_row)
         self.bridge.message.connect(self.log)
+        self.bridge.imageExported.connect(self._save_lab_image)
+        self.bridge.projectCleared.connect(self._on_project_cleared)
         self.view.load(QUrl.fromLocalFile(str(WEB / "map.html")))
         self.setCentralWidget(self.view)
 
@@ -176,19 +213,77 @@ class MainWindow(QMainWindow):
         self.cb_dem = QComboBox()
         for k, v in config.DEM_SOURCES.items():
             self.cb_dem.addItem(v, k)
+        last = self.settings.value("dem_source", "")
+        if last in config.DEM_SOURCES:
+            self.cb_dem.setCurrentIndex(list(config.DEM_SOURCES).index(last))
         self.cb_dem.currentIndexChanged.connect(self._dem_source_changed)
-        self.files_list = QListWidget()
-        self.files_list.setMaximumHeight(70)
+        self.files_list = FileDropList(self._files_dropped)
+        self.files_list.setMaximumHeight(60)
+        self.files_list.setToolTip("Arrastra aquí ficheros LAZ/LAS o GeoTIFF")
         self.btn_files = QPushButton("Elegir ficheros…")
         self.btn_files.clicked.connect(self._choose_files)
         self.sp_res = QDoubleSpinBox(decimals=2, minimum=0, maximum=100, singleStep=0.5, value=0)
         self.sp_res.setSpecialValueText("auto")
         self.sp_res.setSuffix(" m")
+        # LiDAR: carpeta de hojas + asistente de descarga + cobertura de la zona
+        self.laz_box = QWidget()
+        ll = QVBoxLayout(self.laz_box)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.lbl_lazdir = QLabel()
+        self.lbl_lazdir.setWordWrap(True)
+        b_dir = QPushButton("Cambiar carpeta…")
+        b_dir.clicked.connect(self._choose_laz_dir)
+        b_open = QPushButton("Abrir")
+        b_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.laz_dir()))))
+        r1 = QHBoxLayout()
+        r1.addWidget(self.lbl_lazdir, 1)
+        r1.addWidget(b_dir)
+        r1.addWidget(b_open)
+        self.btn_dl = QPushButton("⬇ Descargar LiDAR de esta zona (CNIG)…")
+        self.btn_dl.setStyleSheet("font-weight:bold;padding:5px")
+        self.btn_dl.clicked.connect(self.open_lidar_download)
+        self.lbl_cov = QLabel("Selecciona una zona para ver qué hojas LiDAR tienes.")
+        self.lbl_cov.setWordWrap(True)
+        ll.addLayout(r1)
+        ll.addWidget(self.btn_dl)
+        ll.addWidget(self.lbl_cov)
+        self.coverage: laz_catalog.Coverage | None = None
         df.addRow("Fuente:", self.cb_dem)
+        df.addRow(self.laz_box)
         df.addRow(self.btn_files)
         df.addRow(self.files_list)
         df.addRow("Resolución:", self.sp_res)
         lay.addWidget(dem)
+
+        ess = QGroupBox("Detección")
+        ef = QFormLayout(ess)
+        self.sp_sigma = QDoubleSpinBox(minimum=0.5, maximum=6, value=2.5, singleStep=0.25, suffix=" σ")
+        self.sp_sigma.setToolTip("Mayor = más exigente (menos candidatos, más fiables)")
+        self.sp_maxc = QSpinBox(minimum=10, maximum=5000, value=150, singleStep=25)
+        self.sp_maxc.setToolTip("Solo se muestran los mejores; el resto queda en descartados.geojson")
+        self.ck_drain = QCheckBox("Ignorar ríos, arroyos y vaguadas", checked=True)
+        self.ck_drain.setToolTip("Los cauces parecen zanjas y sus orillas muros: se excluyen "
+                                 "(capa «Cauces y vaguadas» para ver qué se ha quitado)")
+        ef.addRow("Exigencia:", self.sp_sigma)
+        ef.addRow("Máx. candidatos:", self.sp_maxc)
+        ef.addRow(self.ck_drain)
+        lay.addWidget(ess)
+
+        self.btn_adv = QPushButton("▸ Opciones avanzadas")
+        self.btn_adv.setFlat(True)
+        self.btn_adv.setStyleSheet("text-align:left;color:#555")
+        lay.addWidget(self.btn_adv)
+        self.adv = QWidget()
+        al = QVBoxLayout(self.adv)
+        al.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.adv)
+        self.adv.setVisible(False)
+
+        def _toggle_adv():
+            v = not self.adv.isVisible()
+            self.adv.setVisible(v)
+            self.btn_adv.setText(("▾" if v else "▸") + " Opciones avanzadas")
+        self.btn_adv.clicked.connect(_toggle_adv)
 
         par = QGroupBox("Parámetros de detección")
         pf = QFormLayout(par)
@@ -196,19 +291,19 @@ class MainWindow(QMainWindow):
         self.sp_lrm.setToolTip("Radio del filtro del Modelo de Relieve Local: algo mayor que las estructuras buscadas")
         self.sp_svf = QDoubleSpinBox(minimum=2, maximum=200, value=20, suffix=" m")
         self.sp_dirs = QSpinBox(minimum=4, maximum=32, value=16)
-        self.sp_sigma = QDoubleSpinBox(minimum=0.5, maximum=6, value=2.0, singleStep=0.25, suffix=" σ")
-        self.sp_sigma.setToolTip("Menor = más sensible (más candidatos y más falsos positivos)")
+        self.sp_amp = QDoubleSpinBox(minimum=0, maximum=5, value=0.15, singleStep=0.05, suffix=" m")
+        self.sp_amp.setToolTip("Altura/profundidad mínima: por debajo es ruido del LiDAR")
         self.sp_minarea = QDoubleSpinBox(minimum=1, maximum=100000, value=20, suffix=" m²")
         self.sp_maxarea = QDoubleSpinBox(minimum=10, maximum=1e7, value=20000, suffix=" m²")
         self.ck_rings = QCheckBox("Buscar recintos circulares (Hough)", checked=True)
         pf.addRow("Radio LRM:", self.sp_lrm)
         pf.addRow("Radio SVF/apertura:", self.sp_svf)
         pf.addRow("Direcciones SVF:", self.sp_dirs)
-        pf.addRow("Sensibilidad:", self.sp_sigma)
+        pf.addRow("Amplitud mín.:", self.sp_amp)
         pf.addRow("Área mín.:", self.sp_minarea)
         pf.addRow("Área máx.:", self.sp_maxarea)
         pf.addRow(self.ck_rings)
-        lay.addWidget(par)
+        al.addWidget(par)
 
         hist = QGroupBox("Fotografía aérea histórica (comparación con PNOA actual)")
         hl = QVBoxLayout(hist)
@@ -229,7 +324,7 @@ class MainWindow(QMainWindow):
         hf.addRow("Resolución ortos:", self.sp_ortho)
         hf.addRow("Umbral cambio:", self.sp_change)
         hl.addLayout(hf)
-        lay.addWidget(hist)
+        al.addWidget(hist)
 
         out = QHBoxLayout()
         self.ed_out = QLineEdit(self.settings.value("out_dir", str(Path.home() / "LidarExplorer")))
@@ -239,7 +334,7 @@ class MainWindow(QMainWindow):
         out.addWidget(QLabel("Salida:"))
         out.addWidget(self.ed_out)
         out.addWidget(b)
-        lay.addLayout(out)
+        al.addLayout(out)
 
         run = QHBoxLayout()
         self.btn_run = QPushButton("▶ Analizar zona")
@@ -254,7 +349,9 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.progress)
         self.logbox = QPlainTextEdit(readOnly=True)
         self.logbox.setMaximumBlockCount(2000)
-        lay.addWidget(self.logbox, 1)
+        self.logbox.setMaximumHeight(140)
+        lay.addWidget(self.logbox)
+        lay.addStretch(1)
         self._dem_source_changed()
         return w
 
@@ -300,6 +397,19 @@ class MainWindow(QMainWindow):
     def _on_page_ready(self):
         cat = {"basemaps": config.BASEMAPS, "overlays": config.OVERLAYS + self._custom_layers()}
         self.js(f"initCatalog({json.dumps(cat)})")
+        if self._pending_project:
+            d, self._pending_project = self._pending_project, None
+            try:
+                man = load_project(d)
+            except FileNotFoundError:
+                self.log(f"{d}: no contiene proyecto.json")
+                return
+            bb = man.get("bbox")
+            if bb:
+                self._on_bbox(*bb)
+                self.js(f"setBBox({bb[0]},{bb[1]},{bb[2]},{bb[3]},false)")
+            self.show_project(man)
+            self.tabs.setCurrentIndex(1)
 
     def _on_bbox(self, w, s, e, n):
         try:
@@ -311,6 +421,7 @@ class MainWindow(QMainWindow):
         warn = "  ⚠ demasiado grande" if area > config.MAX_AREA_KM2 else ""
         self.lbl_bbox.setText(f"{w:.5f}, {s:.5f}, {e:.5f}, {n:.5f}\n{area:.2f} km²{warn}")
         self.statusBar().showMessage(f"Zona seleccionada: {area:.2f} km²")
+        self._update_coverage()
 
     def _enter_bbox(self):
         txt, ok = QInputDialog.getText(self, "Zona", "oeste, sur, este, norte (grados WGS84):")
@@ -326,9 +437,74 @@ class MainWindow(QMainWindow):
 
     def _dem_source_changed(self):
         src = self.cb_dem.currentData()
-        local = src in ("local_laz", "local_tif")
-        self.btn_files.setEnabled(local)
-        self.files_list.setEnabled(local)
+        self.settings.setValue("dem_source", src)
+        laz = src == "local_laz"
+        self.laz_box.setVisible(laz)
+        self.btn_files.setVisible(src == "local_tif" or laz)
+        self.files_list.setVisible(src == "local_tif" or laz)
+        self.btn_files.setText("Añadir ficheros sueltos…" if laz else "Elegir ficheros…")
+        self.lbl_lazdir.setText(f"Carpeta LiDAR: {self.laz_dir()}")
+        if laz:
+            self._update_coverage()
+
+    # ------------------------------------------------------------- LiDAR local
+    def laz_dir(self) -> Path:
+        return Path(self.settings.value("laz_dir", str(laz_catalog.default_folder())))
+
+    def _choose_laz_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Carpeta con hojas LiDAR (LAZ/LAS)", str(self.laz_dir()))
+        if d:
+            self.settings.setValue("laz_dir", d)
+            self.lbl_lazdir.setText(f"Carpeta LiDAR: {d}")
+            self._update_coverage()
+
+    def _extra_files(self) -> list[str]:
+        return [self.files_list.item(i).text() for i in range(self.files_list.count())]
+
+    def _update_coverage(self):
+        if self.cb_dem.currentData() != "local_laz":
+            return
+        try:
+            tiles = laz_catalog.scan(self.laz_dir(), self._extra_files())
+        except OSError as e:
+            self.lbl_cov.setText(f"⚠ No se puede leer la carpeta: {e}")
+            return
+        if self.bbox is None:
+            self.coverage = None
+            self.lbl_cov.setText(f"{len(tiles)} hojas LiDAR en la carpeta. Selecciona una zona.")
+            return
+        cov = laz_catalog.coverage(self.bbox, tiles, utm_epsg(*self.bbox.center))
+        self.coverage = cov
+        txt = cov.summary()
+        if cov.tiles:
+            mpx = self.bbox.area_km2() * 1e6 / cov.suggested_res ** 2 / 1e6
+            if mpx > 16:
+                txt += (f"\n⚠ {mpx:.0f} Mpx a {cov.suggested_res:g} m: tardará. "
+                        "Para el máximo detalle conviene una zona de 1–3 km².")
+        color = "#2e7d32" if cov.fraction >= 0.98 else "#ef6c00" if cov.tiles else "#c62828"
+        self.lbl_cov.setStyleSheet(f"color:{color}")
+        self.lbl_cov.setText(txt)
+
+    def open_lidar_download(self):
+        from .lidar_download import LidarDownloadDialog
+        dlg = LidarDownloadDialog(self.bbox, self.laz_dir(), self)
+        dlg.tilesChanged.connect(self._update_coverage)
+        dlg.exec()
+        self._update_coverage()
+
+    def _files_dropped(self, paths: list[str]):
+        src = self.cb_dem.currentData()
+        lidar = [p for p in paths if Path(p).suffix.lower() in (".laz", ".las")]
+        tifs = [p for p in paths if Path(p).suffix.lower() in (".tif", ".tiff")]
+        if lidar and src != "local_laz":
+            self.cb_dem.setCurrentIndex(list(config.DEM_SOURCES).index("local_laz"))
+        elif tifs and not lidar and src != "local_tif":
+            self.cb_dem.setCurrentIndex(list(config.DEM_SOURCES).index("local_tif"))
+        have = set(self._extra_files())
+        for p in lidar or tifs:
+            if p not in have:
+                self.files_list.addItem(p)
+        self._update_coverage()
 
     def _choose_files(self):
         src = self.cb_dem.currentData()
@@ -336,8 +512,10 @@ class MainWindow(QMainWindow):
         files, _ = QFileDialog.getOpenFileNames(self, "Ficheros", self.settings.value("data_dir", ""), filt)
         if files:
             self.settings.setValue("data_dir", str(Path(files[0]).parent))
-            self.files_list.clear()
-            self.files_list.addItems(files)
+            if src != "local_laz":
+                self.files_list.clear()
+            self.files_list.addItems([f for f in files if f not in self._extra_files()])
+            self._update_coverage()
 
     def _choose_out(self):
         d = QFileDialog.getExistingDirectory(self, "Carpeta de resultados", self.ed_out.text())
@@ -348,12 +526,23 @@ class MainWindow(QMainWindow):
         hist = [self.hist_list.item(i).data(Qt.ItemDataRole.UserRole)
                 for i in range(self.hist_list.count())
                 if self.hist_list.item(i).checkState() == Qt.CheckState.Checked]
+        src = self.cb_dem.currentData()
+        files = self._extra_files()
+        res = self.sp_res.value()
+        if src == "local_laz":
+            self._update_coverage()
+            if self.coverage and self.coverage.tiles:
+                files = self.coverage.files
+                if res <= 0:
+                    res = self.coverage.suggested_res
         return AnalysisParams(
-            dem_source=self.cb_dem.currentData(),
-            dem_files=[self.files_list.item(i).text() for i in range(self.files_list.count())],
-            dem_res=self.sp_res.value(), lrm_radius_m=self.sp_lrm.value(),
+            dem_source=src,
+            dem_files=files,
+            dem_res=res, lrm_radius_m=self.sp_lrm.value(),
             svf_radius_m=self.sp_svf.value(), svf_dirs=self.sp_dirs.value(),
             sensitivity_sigma=self.sp_sigma.value(), min_area_m2=self.sp_minarea.value(),
+            min_amplitude_m=self.sp_amp.value(), exclude_drainage=self.ck_drain.isChecked(),
+            max_candidates=self.sp_maxc.value(),
             max_area_m2=self.sp_maxarea.value(), detect_rings=self.ck_rings.isChecked(),
             historic_layers=hist, ortho_res=self.sp_ortho.value(),
             change_threshold=self.sp_change.value(), name=self.ed_name.text().strip(),
@@ -365,8 +554,21 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Zona", "Primero selecciona una zona en el mapa.")
             return
         p = self._params()
-        if p.dem_source in ("local_laz", "local_tif") and not p.dem_files:
-            QMessageBox.information(self, "MDT", "Elige los ficheros locales.")
+        if p.dem_source == "local_laz" and not p.dem_files:
+            r = QMessageBox.question(
+                self, "LiDAR", "No tienes hojas LiDAR que cubran esta zona.\n\n"
+                "¿Abrir el asistente para descargarlas del CNIG?")
+            if r == QMessageBox.StandardButton.Yes:
+                self.open_lidar_download()
+            return
+        if p.dem_source == "local_laz" and self.coverage and self.coverage.fraction < 0.95:
+            r = QMessageBox.question(
+                self, "LiDAR", f"Las hojas solo cubren el {self.coverage.fraction:.0%} de la zona; "
+                "el resto se rellenará por interpolación.\n\n¿Analizar igualmente?")
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        if p.dem_source == "local_tif" and not p.dem_files:
+            QMessageBox.information(self, "MDT", "Elige o arrastra los GeoTIFF del MDT.")
             return
         if self.bbox.area_km2() > config.MAX_AREA_KM2:
             QMessageBox.warning(self, "Zona", f"Máximo {config.MAX_AREA_KM2} km² por análisis.")
@@ -407,6 +609,12 @@ class MainWindow(QMainWindow):
         web["key"] = key
         web["overlays"] = [dict(o, url=file_url(o["file"])) for o in man["overlays"]]
         web.pop("log", None)
+        lab = man.get("lab")
+        if lab:
+            base = Path(man["folder"]) / "web" / "lab"
+            lab = dict(lab, name=man.get("nombre") or "zona",
+                       base=file_url(base) + "/")
+        web["lab"] = lab
         web.pop("params", None)
         self.js(f"addProject({json.dumps(web)})")
         self.features = man["features"]
@@ -414,6 +622,13 @@ class MainWindow(QMainWindow):
         self.btn_folder.setEnabled(True)
         self.btn_report.setEnabled(True)
         self.log(f"Resultados: {self.project_dir}")
+
+    def _on_project_cleared(self):
+        self.features = []
+        self._fill_table()
+        self.btn_folder.setEnabled(False)
+        self.btn_report.setEnabled(False)
+        self.statusBar().showMessage("Resultado quitado del visor (sigue en su carpeta)", 5000)
 
     def _fill_table(self):
         flt = self.ed_filter.text().lower()
@@ -453,6 +668,20 @@ class MainWindow(QMainWindow):
                 break
 
     # ------------------------------------------------------------- extras
+    def _save_lab_image(self, name: str, data_url: str):
+        import base64
+        from ..analysis.lab import save_export
+        if not getattr(self, "project_dir", None):
+            return
+        try:
+            png = base64.b64decode(data_url.split(",", 1)[1])
+            p = save_export(self.project_dir, name, png)
+        except Exception as e:
+            self.log(f"⚠ Exportar imagen: {e}")
+            return
+        self.log(f"Imagen georreferenciada guardada: {p}")
+        self.statusBar().showMessage(f"Guardado {p.name} (+ .pgw/.prj, EPSG:3857)", 8000)
+
     def open_project(self):
         d = QFileDialog.getExistingDirectory(self, "Carpeta de resultado", self.ed_out.text())
         if not d:
@@ -525,6 +754,8 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("LiDAR Explorer")
-    w = MainWindow()
+    # python run.py [carpeta_de_resultado]  → abre ese resultado al arrancar
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    w = MainWindow(args[0] if args else None)
     w.show()
     sys.exit(app.exec())

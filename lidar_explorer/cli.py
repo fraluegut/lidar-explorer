@@ -23,7 +23,7 @@ def main(argv=None):
     ap.add_argument("--res", type=float, default=0.0, help="resolución MDT (m); 0=auto")
     ap.add_argument("--lrm", type=float, default=15.0, help="radio LRM (m)")
     ap.add_argument("--svf", type=float, default=20.0, help="radio SVF (m)")
-    ap.add_argument("--sigma", type=float, default=2.0, help="sensibilidad (σ)")
+    ap.add_argument("--sigma", type=float, default=2.5, help="sensibilidad (σ)")
     ap.add_argument("--historic", nargs="*", default=config.DEFAULT_HISTORIC,
                     help="ids de capas históricas: " + ", ".join(
                         o["id"] for o in config.OVERLAYS if o["kind"] == "ortho"))

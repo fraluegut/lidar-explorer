@@ -93,7 +93,7 @@ DEFAULT_HISTORIC = ["ams1956", "inter1973", "nacional1981"]
 # Fuentes de MDT disponibles para el análisis.
 DEM_SOURCES = {
     "ign_mdt05": "IGN MDT05 (LiDAR PNOA, 5 m, España, en línea)",
-    "local_laz": "Nube de puntos LAZ/LAS local (CNIG PNOA-LiDAR)",
+    "local_laz": "LiDAR PNOA (nube LAZ, máximo detalle 0,5–1 m)",
     "local_tif": "MDT GeoTIFF local (p. ej. MDT02 CNIG)",
     "terrarium": "Global AWS Terrain Tiles (~10-30 m, cualquier país)",
 }

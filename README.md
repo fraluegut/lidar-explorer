@@ -31,13 +31,86 @@ python -m venv .venv
 Ejecutable autónomo (sin Python instalado): `scripts/build_windows.bat` o `scripts/build_linux.sh`
 (PyInstaller; genera `dist/LidarExplorer/`).
 
+En **WSL2** usa `scripts/lanzar_wsl.sh [carpeta]` (X11 + render por software; la GPU
+virtual de WSLg hace abortar el visor).
+
+### LiDAR de máximo detalle (PNOA)
+
+Fuente «LiDAR PNOA (nube LAZ…)»: el programa usa solo las hojas de tu **carpeta LiDAR**
+(`~/LidarExplorer/lidar` por defecto) que tocan la zona, leyendo sus cabeceras, y elige la
+resolución por densidad total de la nube (≥ 20 pt/m² → 0,5 m; 2–20 pt/m² → 1 m). Solo ~40 %
+de los puntos son suelo: con 10 pt/m² hay ~4 de suelo y a 0,5 m un cuarto de las celdas
+quedaría vacío, rellenado con relieve inventado. Los huecos se rellenan con una superficie
+suave (convolución normalizada), no con facetas. Bajo el botón verás qué % de la zona cubren.
+
+**⬇ Descargar LiDAR de esta zona (CNIG)** abre la web oficial del CNIG dentro del programa y
+te dice qué hojas de 1×1 km buscar (p. ej. `236-4081`). Tú pulsas descargar en cada una (el
+CNIG exige captcha y licencia, el programa no descarga por su cuenta); cada fichero se
+guarda solo en la carpeta LiDAR, los ZIP se descomprimen y la cobertura se actualiza.
+También puedes arrastrar LAZ a la lista de ficheros.
+
+| Cobertura PNOA-LiDAR | pt/m² | Precisión Z | MDT útil |
+|---|---|---|---|
+| 1ª (2009-15) | 0,5 | 20 cm | 2–5 m (es la base del MDT05) |
+| 2ª (2015-21; Andalucía 2020-21) | 0,5–2 (≈1,5) | 15 cm | 1 m |
+| 3ª (2022-…) | 5 | ~10 cm | 0,5 m |
+
+Con LAZ conviene zonas de 1–3 km²: a 0,5 m, 4 km² son 16 Mpx.
+
+### Ejemplo: Sierra de Gibalbín (El Cuervo – Jerez)
+
+```bash
+scripts/ejemplo_gibalbin.sh          # descarga y analiza (~3 min) y abre el visor
+scripts/ejemplo_gibalbin.sh --no-gui # solo genera examples/gibalbin/
+python run.py examples/gibalbin      # reabrir un resultado al arrancar
+```
+
+Zona de ~4 km² alrededor del cerro de Gibalbín (oppidum ibero-romano), entre El Cuervo de
+Sevilla y Jerez: MDT05 IGN, vuelo americano 1956, Interministerial y Nacional.
+
 ## Uso
 
 1. Busca un lugar (nombre o `lat, lon`) en la barra superior del mapa.
 2. **▭ Seleccionar zona** y arrastra un rectángulo (máx. 40 km²; lo razonable son 0,5–5 km²).
 3. Elige la fuente del MDT y las fotos históricas a comparar. **▶ Analizar zona**.
-4. Al terminar aparece un grupo «Resultado: …» en el panel de capas y la pestaña **Candidatos**
+4. Al terminar se abre el **estudio de relieve** y la pestaña **Candidatos**
    (clic en una fila → el mapa vuela al candidato; clic en un polígono → selecciona la fila).
+
+Botones de la barra superior del mapa:
+
+- **🗺 Solo mapa** — aparta todo lo analizado (relieve, candidatos, estudio) y deja el mapa
+  base con el panel de capas abierto para superponer otra ortofoto o cartografía. Pulsar otra
+  vez lo devuelve tal como estaba.
+- **◎ Candidatos** (tecla C) — mostrar / ocultar los polígonos.
+- **✕ Quitar resultado** — lo saca del visor (la carpeta no se toca). Abrir otro resultado
+  sustituye al anterior.
+
+En el panel izquierdo solo quedan la zona, la fuente del MDT y tres controles de detección
+(exigencia, máximo de candidatos, ignorar cauces); el resto está en «Opciones avanzadas».
+
+### Estudio de relieve (en vivo)
+
+Panel oscuro a la izquierda al abrir un resultado. Funciona como un DStretch para el terreno:
+sombreados, pendiente y mezclas se recalculan en la GPU a partir del MDT real, así que mover
+una barra se ve al instante.
+
+- **Presets** (teclas `1`–`9`, `0` restablece): luz rasante, VAT, microrrelieve LRM,
+  fosos/caminos hundidos, túmulos/muros, altura + sombra, foto 1956 + relieve, DStretch foto,
+  exageración extrema. «+ Guardar ajuste» guarda el ajuste actual como preset propio.
+- **Luz y relieve**: azimut, altura del sol y exageración vertical (×0,5–×32).
+  Mantén `L` y mueve el ratón: la luz sigue al cursor, como una linterna. `R` la hace girar sola.
+- **Capas** (de abajo arriba): foto aérea, hipsometría, SVF, aperturas ±, pendiente, sombreado
+  multidireccional, sombreado de una luz, LRM (radio elegible). Cada una con visible, **S** (verla
+  sola), opacidad y ⚙: fusión, paleta, invertir, gamma, puntos negro/blanco.
+  `Espacio` alterna entre ver sola la capa elegida y ver la mezcla.
+- **Foto aérea**: actual, 1956, 1973-86, 1981-86, con **DStretch** RGB, LAB o LAB solo color
+  (intensidad ajustable; opcionalmente calculado solo con lo que se ve).
+- **Ajuste global**: brillo, contraste, gamma, saturación.
+- `P` / 💾 exporta un PNG georreferenciado (`.pgw` + `.prj`, EPSG:3857) a `exportados/`.
+- `?` muestra todos los atajos; `F` oculta los paneles.
+
+El detalle lo limita el MDT: el MDT05 en línea da 5 m/píxel. Para ver estructuras pequeñas usa
+LAZ PNOA-LiDAR (0,5–1 m) o el MDT02 del CNIG como fuente.
 
 ### Combinar capas
 
@@ -103,7 +176,18 @@ En la carpeta de salida (`~/LidarExplorer/AAAAMMDD_HHMMSS_nombre/`):
 
 ### Detección automática
 
-- **Anomalías de relieve**: umbral robusto (k·σ por MAD) sobre el LRM, filtrado por área y pendiente,
+- **Cauces y vaguadas**: acumulación de flujo D8 sobre el MDT sin sumideros (*priority-flood*).
+  Donde drenan ≥ 2 ha hay cauce; la franja de ±(radio LRM + 4 m), mayor en ríos grandes, se
+  excluye: el lecho saldría como «zanja» y las orillas como «muro». Capa «Cauces, agua
+  y huecos (excluidos)» para ver lo quitado; los descartados quedan en `descartados.geojson`.
+  En llano solo cuenta como cauce lo que está encajado ≥ 15 cm respecto a su entorno.
+- **Agua y huecos** (solo LAZ): zonas ≥ 150 m² sin ningún punto de suelo (el láser no
+  vuelve del agua; edificios, vegetación cerrada) son MDT interpolado y se excluyen.
+- **Líneas largas y rectas** (> 150 m): terraplenes de vía/carretera, linderos, acequias;
+  se marcan como «probable infraestructura» y puntúan menos.
+- **Anomalías de relieve**: umbral robusto (k·σ por MAD, 2,5 por defecto) sobre el LRM, amplitud
+  ≥ 15 cm (ruido vertical del LiDAR), sin tocar el borde de la zona (el filtro fabrica falsos
+  muros ahí), filtrado por área y pendiente,
   clasificación por forma: *circular* (túmulo/hoyo), *lineal* (muro/zanja/camino),
   *rectangular* (posible estructura), *irregular*.
 - **Recintos circulares**: transformada de Hough sobre bordes del LRM (radios 6–60 m).
@@ -112,7 +196,7 @@ En la carpeta de salida (`~/LidarExplorer/AAAAMMDD_HHMMSS_nombre/`):
   expresado como z-score robusto (resalta lo *anómalamente* distinto, no la rotación de cultivos).
 - **Realce de marcas** (cultivo/suelo/humedad) en cada foto histórica: diferencia de gaussianas 1,5–12 m.
 - **Fusión**: cada candidato LiDAR suma apoyos si coincide con cambio o marcas en fotos históricas
-  (`score_total = score × (1 + 0,25·nº apoyos)`).
+  (`score_total = score × (1 + 0,25·nº apoyos)`). Se muestran los 150 mejores.
 
 > Los candidatos son **hipótesis para revisar**, no yacimientos. Habrá muchos falsos positivos
 > (majanos, balsas, linderos, caminos recientes, artefactos del MDT). Ajusta *Sensibilidad*,

@@ -161,3 +161,26 @@ def fill_nodata(a: np.ndarray, max_dist_px: int | None = None) -> np.ndarray:
     if max_dist_px is not None:
         out[dist > max_dist_px] = np.nan
     return out
+
+
+def fill_gaps_smooth(a: np.ndarray, sigmas=(1, 2, 4, 8, 16)) -> np.ndarray:
+    """Rellena NaN por convolución normalizada a escalas crecientes.
+
+    A diferencia del vecino más cercano, no crea facetas planas con escalones (que en
+    un sombreado parecen estructuras y disparan falsos candidatos): los huecos se
+    cubren con una superficie suave interpolada de los puntos de alrededor."""
+    from scipy import ndimage
+
+    out = a.astype(np.float32).copy()
+    hole = ~np.isfinite(out)
+    if not hole.any():
+        return out
+    for sg in sigmas:
+        valid = np.isfinite(out)
+        w = ndimage.gaussian_filter(valid.astype(np.float32), sg)
+        num = ndimage.gaussian_filter(np.where(valid, out, 0).astype(np.float32), sg)
+        fill = ~valid & (w > 0.05)
+        out[fill] = num[fill] / w[fill]
+        if np.isfinite(out).all():
+            return out
+    return fill_nodata(out)

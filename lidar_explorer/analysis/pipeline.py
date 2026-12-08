@@ -31,7 +31,11 @@ class AnalysisParams:
     lrm_radius_m: float = 15.0
     svf_radius_m: float = 20.0
     svf_dirs: int = 16
-    sensitivity_sigma: float = 2.0
+    sensitivity_sigma: float = 2.5
+    min_amplitude_m: float = 0.15
+    exclude_drainage: bool = True     # descarta cauces, arroyos y vaguadas (y sus orillas)
+    drainage_area_m2: float = 20_000  # área drenada a partir de la cual hay cauce
+    max_candidates: int = 150         # solo los mejores; el resto va a descartados.geojson
     min_area_m2: float = 20.0
     max_area_m2: float = 20000.0
     detect_rings: bool = True
@@ -155,11 +159,38 @@ class Pipeline:
                              colorize(chm, "viridis", 0, max(2, np.percentile(chm, 99))),
                              grid, Raster(chm, grid))
 
+        drain = None
+        if p.exclude_drainage:
+            self.msg("Red de drenaje (cauces y vaguadas que no deben contar como estructuras)", 0.52)
+            drain, acc = terrain.drainage_mask(dem, res, p.drainage_area_m2,
+                                               max(8.0, p.lrm_radius_m + 4.0))
+            rgba = np.zeros(drain.shape + (4,), np.uint8)
+            rgba[drain] = (30, 144, 255, 110)
+            # LiDAR: sin puntos de suelo en zonas amplias = agua (no devuelve el láser),
+            # edificios o vegetación cerrada. Ahí el MDT es interpolado: no hay nada que ver.
+            dens = dem_r.meta.get("ground_density")
+            if dens is not None and dens.shape == drain.shape:
+                from scipy import ndimage
+                void = ndimage.binary_closing(dens == 0, iterations=2)
+                lab, nlab = ndimage.label(void)
+                if nlab:
+                    sizes = np.bincount(lab.ravel()) * res * res
+                    big = sizes >= 150
+                    big[0] = False
+                    void = ndimage.binary_dilation(big[lab], iterations=max(1, int(round(6 / res))))
+                    rgba[void & ~drain] = (160, 160, 160, 110)
+                    self.msg(f"  {void.mean():.0%} de la zona sin suelo LiDAR (agua, edificios…)")
+                    drain = drain | void
+            self.add_overlay("drenaje", "Cauces, agua y huecos (excluidos)", "LiDAR / relieve",
+                             rgba, grid, Raster(np.log10(acc + 1), grid))
+            self.msg(f"  {drain.mean():.0%} de la zona queda excluida")
+
         # ---------------------------------------------------- detecciones relieve
         self.msg("Detectando anomalías del relieve", 0.55)
         feats = detect.relief_anomalies(lrm, grid, k_sigma=p.sensitivity_sigma,
                                         min_area_m2=p.min_area_m2, max_area_m2=p.max_area_m2,
-                                        slope_deg=slp)
+                                        slope_deg=slp, min_amp_m=p.min_amplitude_m,
+                                        border_m=p.lrm_radius_m)
         self.msg(f"{len(feats)} anomalías de relieve")
         if p.detect_rings:
             self.msg("Buscando estructuras circulares (Hough)")
@@ -213,13 +244,34 @@ class Pipeline:
                     kind="cambio: elemento desaparecido/alterado", min_area_m2=100,
                     extra={"capa": lid})
 
+        discarded: list[dict] = []
+        if drain is not None and feats:
+            fr = detect.mask_fraction(feats, drain, grid)
+            keep = []
+            for f, v in zip(feats, fr):
+                if v > 0.35:
+                    f["properties"]["descartado"] = f"cauce/agua/sin suelo ({v:.0%})"
+                    discarded.append(f)
+                else:
+                    keep.append(f)
+            self.msg(f"Descartados {len(discarded)} candidatos sobre cauces, agua o huecos")
+            feats = keep
+
         # ---------------------------------------------------- fusión de evidencias
         self.msg("Cruzando evidencias LiDAR + fotos históricas", 0.92)
         self._fuse(feats, grid, change_maps, mark_maps)
         feats.sort(key=lambda f: -f["properties"].get("score_total", 0))
+        if p.max_candidates and len(feats) > p.max_candidates:
+            for f in feats[p.max_candidates:]:
+                f["properties"]["descartado"] = "fuera de los mejores"
+            self.msg(f"Se muestran los {p.max_candidates} mejores de {len(feats)}")
+            discarded += feats[p.max_candidates:]
+            feats = feats[:p.max_candidates]
         for i, f in enumerate(feats, 1):
             f["properties"]["id"] = i
         self.features = feats
+        (self.out / "descartados.geojson").write_text(json.dumps(
+            {"type": "FeatureCollection", "features": discarded}, ensure_ascii=False))
 
         # ---------------------------------------------------- salida
         gj = {"type": "FeatureCollection", "features": feats}
@@ -228,13 +280,18 @@ class Pipeline:
         (self.out / "proyecto.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1))
         from .report import write_report
         write_report(self.out, manifest, feats)
+        self.msg("Preparando estudio de relieve interactivo", 0.97)
+        from .lab import build_lab
+        build_lab(self.out, progress=lambda m: self.msg(m))
         self.msg(f"Terminado en {time.time() - t0:.0f} s: {len(feats)} candidatos", 1.0)
         return manifest
 
     def _fuse(self, feats, grid, change_maps, mark_maps):
         """Añade a cada candidato el apoyo de otras fuentes y un score_total."""
-        from rasterio.features import geometry_mask
+        from affine import Affine
         from pyproj import Transformer
+        from rasterio.features import geometry_mask
+        from rasterio.windows import from_bounds
         from shapely.ops import transform as stransform
 
         if not change_maps:
@@ -248,24 +305,37 @@ class Pipeline:
         if any_map.shape != (ogrid.height, ogrid.width):
             return
         tr = Transformer.from_crs("EPSG:4326", ogrid.crs, always_xy=True).transform
-        for f in feats:
+        # la variabilidad de cada mapa de marcas se calcula una vez, no por candidato
+        sigmas = {lid: max(detect.robust_sigma(mk), 1e-6) for lid, mk in mark_maps.items()}
+        H, W = any_map.shape
+        n = len(feats)
+        for i, f in enumerate(feats):
+            if i % 200 == 0:
+                self.msg(f"Cruzando evidencias: {i}/{n} candidatos")
             props = f["properties"]
             geom = stransform(tr, shape(f["geometry"])).buffer(ogrid.res * 2)
-            try:
-                m = ~geometry_mask([geom], (ogrid.height, ogrid.width), ogrid.transform)
-            except ValueError:
-                m = np.zeros(any_map.shape, bool)
+            # solo el recuadro del candidato, no la imagen entera
+            win = from_bounds(*geom.bounds, transform=ogrid.transform)
+            r0 = max(0, int(np.floor(win.row_off)))
+            c0 = max(0, int(np.floor(win.col_off)))
+            r1 = min(H, int(np.ceil(win.row_off + win.height)) + 1)
+            c1 = min(W, int(np.ceil(win.col_off + win.width)) + 1)
             support = []
-            if m.any():
-                for lid, ch in change_maps.items():
-                    v = float(np.mean(ch[m]))
-                    if v > 0.35 and not props["origen"].startswith("Cambio"):
-                        support.append(f"cambio {lid} ({v:.2f})")
-                for lid, mk in mark_maps.items():
-                    sig = detect.robust_sigma(mk)
-                    v = float(np.mean(np.abs(mk[m]))) / max(sig, 1e-6)
-                    if v > 1.5:
-                        support.append(f"marcas {lid} ({v:.1f}σ)")
+            if r1 > r0 and c1 > c0:
+                try:
+                    m = ~geometry_mask([geom], (r1 - r0, c1 - c0),
+                                       ogrid.transform * Affine.translation(c0, r0))
+                except ValueError:
+                    m = np.zeros((r1 - r0, c1 - c0), bool)
+                if m.any():
+                    for lid, ch in change_maps.items():
+                        v = float(np.mean(ch[r0:r1, c0:c1][m]))
+                        if v > 0.35 and not props["origen"].startswith("Cambio"):
+                            support.append(f"cambio {lid} ({v:.2f})")
+                    for lid, mk in mark_maps.items():
+                        v = float(np.mean(np.abs(mk[r0:r1, c0:c1][m]))) / sigmas[lid]
+                        if v > 1.5:
+                            support.append(f"marcas {lid} ({v:.1f}σ)")
             props["apoyos"] = ", ".join(support)
             props["n_fuentes"] = 1 + len(support)
             props["score_total"] = round(props.get("score", 0) * (1 + 0.25 * len(support)), 3)
@@ -289,6 +359,22 @@ def load_project(folder: str | Path) -> dict:
     folder = Path(folder)
     man = json.loads((folder / "proyecto.json").read_text())
     man["folder"] = str(folder)
+    # Las rutas se guardan tal como se generaron (relativas al directorio de trabajo
+    # de entonces); si la carpeta se ha movido o se abre desde otro sitio, se
+    # rebasan a <carpeta>/<web|raster>/<fichero>.
+    for o in man.get("overlays", []):
+        for k in ("file", "tif"):
+            p = o.get(k)
+            if p and not Path(p).exists():
+                cand = folder / Path(p).parent.name / Path(p).name
+                if cand.exists():
+                    o[k] = str(cand)
+    from .lab import build_lab
+    try:
+        man["lab"] = build_lab(folder, progress=lambda m: None)
+    except Exception as e:  # el estudio es opcional: no impide abrir el resultado
+        man["lab"] = None
+        man.setdefault("log", []).append(f"⚠ Estudio de relieve: {e}")
     gj = folder / man.get("candidatos", "candidatos.geojson")
     man["features"] = json.loads(gj.read_text())["features"] if gj.exists() else []
     return man

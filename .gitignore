@@ -6,3 +6,5 @@ dist/
 *.spec
 resultados/
 .pytest_cache/
+examples/
+*.egg-info/

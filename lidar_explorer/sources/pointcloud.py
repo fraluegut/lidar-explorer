@@ -9,7 +9,7 @@ import numpy as np
 from pyproj import CRS as PCRS, Transformer
 from rasterio.crs import CRS
 
-from ..geo import Grid, Raster, fill_nodata
+from ..geo import Grid, Raster, fill_gaps_smooth, fill_nodata
 
 GROUND = 2
 NOISE = (7, 18)
@@ -90,10 +90,15 @@ def load_laz_dtm(files: list[str | Path], grid: Grid,
     else:  # nube sin clasificar: aproximación por mínimos
         dtm = np.where(np.isfinite(a_min), a_min, np.nan)
     dsm = np.where(np.isfinite(a_max), a_max, np.nan)
-    dtm = fill_nodata(dtm.reshape(H, W).astype(np.float32))
+    dtm = dtm.reshape(H, W).astype(np.float32)
+    empty = float(np.mean(~np.isfinite(dtm)))
+    if empty > 0.15:
+        progress(f"⚠ {empty:.0%} de celdas sin puntos de suelo a {res:g} m: "
+                 "usa una resolución mayor para no inventar relieve")
+    dtm = fill_gaps_smooth(dtm)
     dsm = fill_nodata(dsm.reshape(H, W).astype(np.float32))
     density = (g_cnt.reshape(H, W) / (res * res)).astype(np.float32)
     return Raster(dtm, grid, meta={
         "source": f"LiDAR local ({len(files)} ficheros, {total:,} puntos)",
-        "dsm": dsm, "ground_density": density,
+        "dsm": dsm, "ground_density": density, "empty_fraction": empty,
     })

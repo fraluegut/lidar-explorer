@@ -133,3 +133,91 @@ def quantization(dem: np.ndarray) -> float:
 def dequantize(dem: np.ndarray, res: float, sigma_m: float = 7.5) -> np.ndarray:
     """Suaviza escalones de cuantización conservando las formas mayores."""
     return ndimage.gaussian_filter(dem, max(1.0, sigma_m / res)).astype(np.float32)
+
+
+def flow_accumulation(dem: np.ndarray, res: float, max_cells: int = 400_000) -> tuple[np.ndarray, int]:
+    """Área drenada (m²) por celda en una rejilla reducida, con encaminamiento D8 sobre el
+    MDT rellenado por *priority-flood* (sin sumideros). Devuelve (acumulación, factor).
+
+    Sirve para reconocer cauces, arroyos y vaguadas: en el relieve local aparecen como
+    «zanjas» alargadas y sus orillas como «muros», que no son lo que buscamos."""
+    import heapq
+
+    H, W = dem.shape
+    f = max(1, int(np.ceil(np.sqrt(H * W / max_cells))))
+    f = max(f, int(round(3.0 / res)))  # ~3 m o más: los cauces no necesitan más detalle
+    h, w = H // f, W // f
+    if h < 3 or w < 3:
+        return np.zeros((0, 0), np.float32), f
+    small = dem[:h * f, :w * f].reshape(h, f, w, f).mean(axis=(1, 3))
+    small = ndimage.gaussian_filter(small, 1.0).ravel()
+    n = h * w
+    closed = np.zeros(n, bool)
+    recv = np.full(n, -1, np.int64)
+    heap = []
+    for i in range(n):
+        r, c = divmod(i, w)
+        if r in (0, h - 1) or c in (0, w - 1):
+            closed[i] = True
+            heap.append((float(small[i]), i))
+    heapq.heapify(heap)
+    order = []
+    nbrs = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+    zl = small.tolist()
+    cl = closed.tolist()
+    rl = recv.tolist()
+    eps = 1e-4
+    push, pop = heapq.heappush, heapq.heappop
+    while heap:
+        z, i = pop(heap)
+        order.append(i)
+        r, c = divmod(i, w)
+        for dr, dc in nbrs:
+            rr, cc = r + dr, c + dc
+            if 0 <= rr < h and 0 <= cc < w:
+                j = rr * w + cc
+                if not cl[j]:
+                    cl[j] = True
+                    rl[j] = i
+                    zj = zl[j]
+                    push(heap, (zj if zj > z else z + eps, j))
+    acc = [float((f * res) ** 2)] * n
+    for i in reversed(order):
+        r = rl[i]
+        if r >= 0:
+            acc[r] += acc[i]
+    acc = np.asarray(acc, np.float32).reshape(h, w)
+    # En llano el encaminamiento es arbitrario (rectas diagonales): un cauce de verdad
+    # además está encajado respecto a su entorno (~30 m).
+    zs = small.reshape(h, w)
+    concave = zs - ndimage.gaussian_filter(zs, max(2.0, 30.0 / (f * res))) < -0.15
+    concave = ndimage.binary_dilation(concave, iterations=1)
+    acc[~concave] = np.minimum(acc[~concave], float((f * res) ** 2))
+    return acc, f
+
+
+def drainage_mask(dem: np.ndarray, res: float, min_area_m2: float = 20_000,
+                  half_width_m: float = 12.0) -> tuple[np.ndarray, np.ndarray]:
+    """Máscara (forma del MDT) de cauces y vaguadas con su franja de orillas, y la
+    acumulación (m²) a tamaño completo. La franja crece con el área drenada: un arroyo
+    de 2 ha ocupa ±``half_width_m`` (conviene ≈ radio del LRM, que es lo que el valle
+    «mancha» en el relieve local); un río de varios km², el triple."""
+    acc, f = flow_accumulation(dem, res)
+    H, W = dem.shape
+    mask = np.zeros((H, W), bool)
+    if acc.size == 0:
+        return mask, np.zeros((H, W), np.float32)
+    cell = f * res
+    small = np.zeros(acc.shape, bool)
+    for area, half_w in ((min_area_m2, half_width_m), (min_area_m2 * 10, 1.8 * half_width_m),
+                         (min_area_m2 * 100, 3 * half_width_m)):
+        ch = acc >= area
+        if not ch.any():
+            break
+        small |= ndimage.distance_transform_edt(~ch) * cell <= half_w
+    big = np.repeat(np.repeat(small, f, 0), f, 1)
+    mask[:big.shape[0], :big.shape[1]] = big
+    acc_full = np.zeros((H, W), np.float32)
+    a = np.repeat(np.repeat(acc, f, 0), f, 1)
+    acc_full[:a.shape[0], :a.shape[1]] = a
+    return mask, acc_full

@@ -31,6 +31,9 @@
   #topbar button, #panel button { padding: 4px 8px; border: 1px solid #999; border-radius: 4px;
               background: #fff; cursor: pointer; }
   #topbar button.on { background: #ffd54f; }
+  #topbar .sep { width: 1px; background: rgba(0,0,0,.25); margin: 2px 2px; }
+  #topbar button:disabled { opacity: .45; cursor: default; }
+  body.maponly #lab, body.maponly #labHud { display: none !important; }
   #coords { position: absolute; bottom: 18px; left: 8px; z-index: 1000; background: rgba(255,255,255,.85);
             padding: 2px 6px; border-radius: 3px; font: 11px monospace; }
   #swipe { position: absolute; top: 0; bottom: 0; width: 4px; margin-left: -2px; background: #fff;
@@ -39,6 +42,61 @@
            background: #fff; border-radius: 50%; text-align: center; line-height: 22px; box-shadow: 0 0 3px #000; }
   .leaflet-container.selecting { cursor: crosshair; }
   #results .feat { cursor: pointer; }
+  /* ---- estudio de relieve ---- */
+  #lab { position: absolute; top: 84px; left: 10px; z-index: 1000; width: 318px; display: none;
+         max-height: calc(100% - 120px); overflow: auto; background: rgba(28,30,34,.94); color: #e8e8e8;
+         border-radius: 6px; box-shadow: 0 1px 8px rgba(0,0,0,.5); padding: 6px 8px; font-size: 12px; }
+  #lab.collapsed > :not(.lhead) { display: none; }
+  #lab button { background: #3a3d44; color: #eee; border: 1px solid #555; border-radius: 4px;
+                padding: 2px 6px; cursor: pointer; font-size: 12px; }
+  #lab button:hover { background: #4b4f58; }
+  #lab select { background: #2b2d32; color: #eee; border: 1px solid #555; font-size: 11px; max-width: 170px; }
+  #lab kbd, #labHelp kbd { background: #555; border-radius: 3px; padding: 0 4px; font: 11px monospace; color: #fff; }
+  #lab .lhead { display: flex; justify-content: space-between; align-items: center; }
+  #lab .lhead span { display: flex; gap: 3px; }
+  #lab h4 { margin: 8px 0 3px; font-size: 11px; text-transform: uppercase; color: #9ab;
+            border-bottom: 1px solid #444; cursor: pointer; user-select: none; }
+  #lab h4.closed + * { display: none; }
+  #lab .mode { margin: 5px 0; padding: 3px 6px; background: #24262b; border-radius: 4px;
+               display: flex; justify-content: space-between; align-items: center; gap: 4px; min-height: 22px; }
+  #lab .mode .solo { color: #ffd54f; font-weight: bold; }
+  #lab .presets { display: flex; flex-wrap: wrap; gap: 3px; }
+  #lab .presets button { font-size: 11px; }
+  #lab .presets.custom { margin-top: 4px; }
+  #lab .presets .del { margin-left: 4px; color: #f88; }
+  #lab .lrow { display: grid; grid-template-columns: 78px 1fr 44px; align-items: center; gap: 4px; margin: 1px 0; }
+  #lab .lrow.btns { grid-template-columns: 18px auto 1fr; }
+  #lab .lrow .val { text-align: right; font: 11px monospace; color: #bbb; }
+  #lab .lrow input[type=range] { width: 100%; }
+  #lab .hint { color: #889; font-size: 11px; }
+  #lab .lay { border-radius: 4px; padding: 1px 3px; }
+  #lab .lay.sel { background: #33404f; outline: 1px solid #5a7fa8; }
+  #lab .lay.dim .nm { color: #888; }
+  #lab .lay.missing { display: none; }
+  #lab .lmain { display: grid; grid-template-columns: 16px 22px 1fr 64px 14px; align-items: center; gap: 4px; }
+  #lab .lmain input[type=range] { width: 64px; }
+  #lab .nm { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #lab .solob { padding: 0 4px; font-size: 11px; }
+  #lab .solob.on { background: #ffd54f; color: #000; }
+  #lab .gear { cursor: pointer; color: #999; }
+  #lab .lay .tools { display: none; margin: 2px 0 6px 20px; }
+  #lab .lay.open .tools { display: block; }
+  #lab .foot { margin-top: 6px; color: #778; font-size: 10px; }
+  #labHud { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 1000;
+            background: rgba(0,0,0,.6); color: #ffd54f; padding: 2px 10px; border-radius: 10px;
+            font: 12px monospace; pointer-events: none; }
+  #labHud:empty { display: none; }
+  #labToast { position: absolute; top: 45%; left: 50%; transform: translate(-50%,-50%); z-index: 1100;
+              background: rgba(0,0,0,.75); color: #fff; padding: 8px 18px; border-radius: 6px; font-size: 16px;
+              opacity: 0; transition: opacity .3s; pointer-events: none; }
+  #labToast.show { opacity: 1; }
+  #labHelp { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); z-index: 1200;
+             background: rgba(20,22,26,.96); color: #eee; padding: 12px 16px; border-radius: 8px; display: none;
+             box-shadow: 0 2px 16px #000; font-size: 12px; }
+  #labHelp.show { display: block; }
+  #labHelp td { padding: 1px 8px 1px 0; }
+  body.clean #lab, body.clean #panel, body.clean #topbar, body.clean #coords { display: none !important; }
+  .leaflet-container.lamp { cursor: crosshair; }
   .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }
 </style>
 </head>
@@ -48,8 +106,16 @@
 <div id="topbar">
   <input id="search" placeholder="Buscar lugar o 'lat, lon'…">
   <button id="btnSel" title="Dibuja un rectángulo sobre el mapa">▭ Seleccionar zona</button>
+  <span class="sep"></span>
+  <button id="btnMapOnly" disabled title="Oculta todo lo analizado para ver o superponer otros mapas. Otra vez: lo recupera">🗺 Solo mapa</button>
+  <button id="btnCands" disabled title="Mostrar / ocultar los candidatos (C)">◎ Candidatos</button>
+  <button id="btnClear" disabled title="Quitar el resultado del visor (no borra la carpeta)">✕ Quitar resultado</button>
 </div>
 <div id="coords"></div>
+<div id="lab"></div>
+<div id="labHud"></div>
+<div id="labToast"></div>
+<div id="labHelp"></div>
 <div id="panel">
   <div style="display:flex;justify-content:space-between;align-items:center">
     <b>Capas</b>
@@ -127,11 +193,15 @@ function setVisible(id, on) {
   const r = state.layers[id]; if (!r) return;
   r.cb.checked = on;
   if (on) r.layer.addTo(map); else map.removeLayer(r.layer);
+  if (id.endsWith("_lab")) document.getElementById("lab").style.display = on ? "block" : "none";
+  if (typeof updateButtons === "function" && state.project) updateButtons();
 }
 function removeLayer(id) {
   const r = state.layers[id]; if (!r) return;
   map.removeLayer(r.layer); r.row.remove(); delete state.layers[id];
   if (state.swipeId === id) setSwipe(null);
+  if (id.endsWith("_lab") && window.removeLab) window.removeLab(id);
+  if (typeof updateButtons === "function") updateButtons();
 }
 
 // ------------------------------------------------------------------ swipe
@@ -201,12 +271,78 @@ function colorFor(p) {
   if (p.origen === "LiDAR") return p.signo === "negativo" ? "#1e88e5" : (p.tipo || "").startsWith("anillo") ? "#8e24aa" : "#e53935";
   return "#ff9800";
 }
+function projectIds() {
+  const k = state.project && state.project.key;
+  return k ? Object.keys(state.layers).filter((id) => id.startsWith(k + "_")) : [];
+}
+const btnMapOnly = document.getElementById("btnMapOnly");
+const btnCands = document.getElementById("btnCands");
+const btnClear = document.getElementById("btnClear");
+function updateButtons() {
+  const has = !!state.project;
+  btnMapOnly.disabled = btnClear.disabled = !has;
+  btnCands.disabled = !(has && state.layers[state.project.key + "_cands"]);
+  btnMapOnly.classList.toggle("on", !!state.mapOnly);
+  const c = has && state.layers[state.project.key + "_cands"];
+  btnCands.classList.toggle("on", !!(c && c.cb.checked));
+}
+// «Solo mapa»: aparta todo lo del resultado (relieve, candidatos, estudio) y lo devuelve tal cual
+function setMapOnly(on) {
+  if (!state.project) on = false;
+  if (on === !!state.mapOnly) return;
+  state.mapOnly = on;
+  for (const id of projectIds()) {
+    const r = state.layers[id];
+    if (on) { r.wasOn = r.cb.checked; setVisible(id, false); }
+    else if (r.wasOn) setVisible(id, true);
+  }
+  document.body.classList.toggle("maponly", on);
+  document.getElementById("panel").classList.toggle("collapsed", !on);
+  updateButtons();
+}
+function setCandidates(on) {
+  if (!state.project) return;
+  const id = state.project.key + "_cands";
+  if (!state.layers[id]) return;
+  if (state.mapOnly && on) setMapOnly(false);
+  setVisible(id, on); updateButtons();
+}
+function clearProject() {
+  if (!state.project) return;
+  setMapOnly(false);
+  for (const id of projectIds()) removeLayer(id);
+  document.querySelectorAll("#layers h3").forEach((h) => {
+    if (h.textContent.startsWith("Resultado:")) { h.nextElementSibling.remove(); h.remove(); }
+  });
+  state.features = {}; state.featLayer = null; state.project = null;
+  document.getElementById("panel").classList.remove("collapsed");
+  updateButtons();
+  py("onProjectCleared");
+}
+btnMapOnly.onclick = () => setMapOnly(!state.mapOnly);
+btnCands.onclick = () => setCandidates(!btnCands.classList.contains("on"));
+btnClear.onclick = clearProject;
+window.setMapOnly = setMapOnly;
+window.clearProject = clearProject;
+document.addEventListener("keydown", (e) => {
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && !/range|checkbox/.test(e.target.type)) return;
+  if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey && !btnCands.disabled) {
+    setCandidates(!btnCands.classList.contains("on")); e.preventDefault();
+  }
+});
+
 window.addProject = function (man) {
+  // un resultado a la vez: el anterior se quita del visor (sigue en su carpeta)
+  if (state.project) clearProject();
+  state.project = { key: man.key };
   const group = "Resultado: " + (man.nombre || "zona") + " (" + man.creado.slice(0, 16).replace("T", " ") + ")";
+  // con estudio en vivo, los PNG fijos son redundantes: quedan plegados y apagados
+  const hasLab = !!man.lab;
   for (const o of man.overlays) {
     const lyr = L.imageOverlay(o.url, o.bounds, { pane: "p_" + man.key + "_" + o.id, interactive: false });
     registerLayer(man.key + "_" + o.id, o.name, group, lyr,
-                  { opacity: o.opacity, visible: o.visible, blend: o.blend, bounds: o.bounds, removable: true });
+                  { opacity: o.opacity, visible: hasLab ? false : o.visible, blend: o.blend,
+                    bounds: o.bounds, removable: true, groupOpen: !hasLab });
   }
   if (man.features && man.features.length) {
     const fl = L.geoJSON({ type: "FeatureCollection", features: man.features }, {
@@ -215,8 +351,9 @@ window.addProject = function (man) {
       onEachFeature: (f, layer) => {
         const p = f.properties;
         state.features[p.id] = layer;
-        const rows = Object.entries(p).map(([k, v]) => `<tr><td><b>${k}</b></td><td>${v}</td></tr>`).join("");
-        layer.bindPopup(`<table style="font-size:12px">${rows}</table>`, { maxWidth: 360 });
+        const rows = Object.entries(p).filter(([k, v]) => v !== "" && v != null)
+          .map(([k, v]) => `<tr><td><b>${k.replace(/_/g, " ")}</b></td><td>${v}</td></tr>`).join("");
+        layer.bindPopup(`<b>#${p.id} · ${p.tipo}</b><table style="font-size:12px">${rows}</table>`, { maxWidth: 360 });
         layer.on("click", () => py("onFeatureClicked", p.id));
       },
     });
@@ -225,6 +362,10 @@ window.addProject = function (man) {
     state.featLayer = fl;
   }
   if (man.bbox) map.fitBounds([[man.bbox[1], man.bbox[0]], [man.bbox[3], man.bbox[2]]]);
+  // el panel de capas se pliega: el estudio de relieve pasa a ser el protagonista
+  if (hasLab) document.getElementById("panel").classList.add("collapsed");
+  updateButtons();
+  if (man.lab && window.addLab) window.addLab(man.lab, man.key, group);
 };
 window.flyToFeature = function (id) {
   const l = state.features[id]; if (!l) return;
@@ -284,9 +425,22 @@ document.getElementById("btnCollapse").onclick = () => document.getElementById("
 if (typeof qt !== "undefined") {
   new QWebChannel(qt.webChannelTransport, (ch) => { bridge = ch.objects.bridge; py("ready"); });
 } else {
-  // modo navegador (pruebas): catálogo mínimo
+  // modo navegador (pruebas): catálogo mínimo; ?lab=<url de la carpeta web/lab/> abre un estudio
   window.initCatalog({ basemaps: [{ name: "OSM", url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", maxZoom: 19 }], overlays: [] });
+  const labUrl = new URLSearchParams(location.search).get("lab");
+  if (labUrl) window.addEventListener("load", async () => {
+    const base = labUrl.endsWith("/") ? labUrl : labUrl + "/";
+    const meta = await (await fetch(base + "lab.json")).json();
+    meta.base = base; meta.name = "prueba";
+    map.fitBounds(meta.bounds);
+    const zq = new URLSearchParams(location.search).get("z");
+    if (zq) map.setZoom(+zq, { animate: false });
+    await window.addLab(meta, "test", "Estudio");
+    const pr = new URLSearchParams(location.search).get("preset");
+    if (pr && window.lab) window.lab.onKey(new KeyboardEvent("keydown", { key: pr }));
+  });
 }
 </script>
+<script src="lab.js"></script>
 </body>
 </html>

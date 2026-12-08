@@ -60,10 +60,14 @@ def classify_shape(area_px: float, perimeter_px: float, major: float, minor: flo
     return kind, circ, elong
 
 
-def relief_anomalies(lrm: np.ndarray, grid: Grid, *, k_sigma: float = 2.0,
+def relief_anomalies(lrm: np.ndarray, grid: Grid, *, k_sigma: float = 2.5,
                      min_area_m2: float = 20.0, max_area_m2: float = 20000.0,
-                     slope_deg: np.ndarray | None = None, max_slope: float = 35.0) -> list[dict]:
-    """Segmenta zonas sobre/bajo-elevadas del LRM y las caracteriza."""
+                     slope_deg: np.ndarray | None = None, max_slope: float = 35.0,
+                     min_amp_m: float = 0.15, border_m: float = 15.0) -> list[dict]:
+    """Segmenta zonas sobre/bajo-elevadas del LRM y las caracteriza.
+
+    ``border_m``: franja del borde (≈ radio del LRM) donde el filtro no tiene vecinos a
+    un lado y fabrica falsos muros/zanjas; lo que la toque se ignora."""
     res = grid.res
     sig = robust_sigma(lrm)
     min_px = max(3, int(min_area_m2 / res ** 2))
@@ -77,12 +81,19 @@ def relief_anomalies(lrm: np.ndarray, grid: Grid, *, k_sigma: float = 2.0,
             m &= slope_deg < max_slope  # evitar taludes / escarpes naturales
         m = ndimage.binary_opening(m, structure=morphology.disk(1))
         lab = measure.label(m, connectivity=2)
+        b = int(np.ceil(border_m / res))
+        H, W = lrm.shape
         for rp in measure.regionprops(lab, intensity_image=lrm):
             if rp.area < min_px or rp.area > max_px:
                 continue
             r0, c0, r1, c1 = rp.bbox
+            if b and (r0 < b or c0 < b or r1 > H - b or c1 > W - b):
+                continue
+            r0, c0, r1, c1 = rp.bbox
             vals = lrm[r0:r1, c0:c1][rp.image]
             amp = float(np.max(vals) if positive else -np.min(vals))
+            if amp < min_amp_m:  # por debajo del ruido vertical del LiDAR (~10–15 cm)
+                continue
             kind, circ, elong = classify_shape(
                 rp.area, rp.perimeter, rp.axis_major_length, rp.axis_minor_length,
                 rp.extent, positive)
@@ -91,6 +102,11 @@ def relief_anomalies(lrm: np.ndarray, grid: Grid, *, k_sigma: float = 2.0,
                 continue
             regularity = max(circ, min(elong / 6, 1.0), rp.extent if rp.extent > 0.8 else 0)
             score = float(np.clip((amp / sig) / 6, 0, 1) * 0.6 + regularity * 0.4)
+            length_m = rp.axis_major_length * res
+            if elong >= 3.0 and length_m > 150:
+                # terraplenes de vía/carretera, linderos y acequias: largos y rectos
+                kind += " (largo: probable infraestructura o linde)"
+                score *= 0.4
             feats.append(_feature(ring, {
                 "origen": "LiDAR",
                 "tipo": kind,
@@ -172,3 +188,34 @@ def regions_from_map(score_map: np.ndarray, grid: Grid, *, threshold: float, ori
         props.update(extra or {})
         feats.append(_feature(ring, props))
     return feats
+
+
+def mask_fraction(feats: list[dict], mask: np.ndarray, grid: Grid) -> list[float]:
+    """Fracción de cada polígono (lon/lat) que cae dentro de ``mask`` (rejilla ``grid``)."""
+    from affine import Affine
+    from rasterio.features import geometry_mask
+    from rasterio.windows import from_bounds
+    from shapely.geometry import shape
+    from shapely.ops import transform as stransform
+
+    tr = Transformer.from_crs("EPSG:4326", grid.crs, always_xy=True).transform
+    H, W = mask.shape
+    out = []
+    for f in feats:
+        geom = stransform(tr, shape(f["geometry"]))
+        win = from_bounds(*geom.bounds, transform=grid.transform)
+        r0 = max(0, int(np.floor(win.row_off)))
+        c0 = max(0, int(np.floor(win.col_off)))
+        r1 = min(H, int(np.ceil(win.row_off + win.height)) + 1)
+        c1 = min(W, int(np.ceil(win.col_off + win.width)) + 1)
+        if r1 <= r0 or c1 <= c0:
+            out.append(0.0)
+            continue
+        try:
+            inside = ~geometry_mask([geom], (r1 - r0, c1 - c0),
+                                    grid.transform @ Affine.translation(c0, r0), all_touched=True)
+        except ValueError:
+            out.append(0.0)
+            continue
+        out.append(float(mask[r0:r1, c0:c1][inside].mean()) if inside.any() else 0.0)
+    return out

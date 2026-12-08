@@ -4,6 +4,8 @@ from rasterio.crs import CRS
 from rasterio.transform import from_origin
 
 from lidar_explorer.analysis import change, detect, terrain
+from pathlib import Path
+
 from lidar_explorer.geo import BBox, Grid, utm_epsg
 from lidar_explorer.sources.dem import parse_ascii_grid
 
@@ -154,3 +156,105 @@ def test_laz_rasterization(tmp_path):
     exp = 100 + 0.1 * (np.arange(50) + 0.5)
     assert np.allclose(r.data.mean(0), exp, atol=0.1)          # suelo sin vegetación
     assert (r.meta["dsm"] - r.data).mean() > 3                  # MDS capta la vegetación
+
+
+def test_lab_stack_roundtrip(tmp_path, grid, synthetic_dem):
+    """La pila del estudio de relieve conserva las alturas (cuantización 16 bits)."""
+    import json
+
+    from lidar_explorer.analysis.lab import build_lab, decode_png, save_export
+    from lidar_explorer.geo import Raster
+
+    (tmp_path / "raster").mkdir()
+    Raster(synthetic_dem, grid).save(tmp_path / "raster" / "dem.tif")
+    hp = terrain.horizon_products(synthetic_dem, RES, 10, 8)
+    Raster(hp["svf"], grid).save(tmp_path / "raster" / "svf.tif")
+    meta = build_lab(tmp_path, progress=lambda m: None)
+    assert meta["layers"]["dem"]["lo"] < 101 and "svf" in meta["layers"]
+    assert meta["lrm_radii"][0] == 5 and abs(meta["cell_m"] - RES) < 0.05
+    st = meta["layers"]["dem"]
+    d = decode_png(tmp_path / "web" / "lab" / "dem.png", st["lo"], st["hi"])
+    v = d[np.isfinite(d)]
+    step = (st["hi"] - st["lo"]) / 65535
+    assert v.min() >= st["lo"] - step and v.max() <= st["hi"] + step
+    assert abs(np.nanmedian(d) - np.median(synthetic_dem)) < 0.5
+    assert json.loads((tmp_path / "web" / "lab" / "lab.json").read_text())["width"] == meta["width"]
+    # exportación georreferenciada
+    from PIL import Image
+    import io
+    buf = io.BytesIO()
+    Image.new("RGBA", (meta["width"], meta["height"])).save(buf, "PNG")
+    p = save_export(tmp_path, "prueba", buf.getvalue())
+    assert p.exists() and p.with_suffix(".pgw").exists() and p.with_suffix(".prj").exists()
+
+
+def test_laz_catalog_coverage(tmp_path):
+    """Las hojas de la carpeta se eligen solas según la zona y se informa de la cobertura."""
+    laspy = pytest.importorskip("laspy")
+    from pyproj import Transformer
+
+    from lidar_explorer.sources import laz_catalog
+
+    def tile(name, x0, y0, size=1000, n=6000):
+        rng = np.random.default_rng(int(x0 + y0) % 1000)
+        hdr = laspy.LasHeader(point_format=3, version="1.2")
+        hdr.scales = [0.01, 0.01, 0.01]
+        hdr.offsets = [x0, y0, 0]
+        las = laspy.LasData(hdr)
+        las.x = rng.uniform(x0, x0 + size, n)
+        las.y = rng.uniform(y0, y0 + size, n)
+        las.z = np.full(n, 100.0)
+        las.classification = np.full(n, 2, np.uint8)
+        las.write(tmp_path / name)
+
+    # dos hojas contiguas de 1 km (huso 30) y una lejana
+    tile("PNOA_A_HU30.laz", 236000, 4080000)
+    tile("PNOA_B_HU30.laz", 237000, 4080000)
+    tile("PNOA_LEJOS_HU30.laz", 300000, 4100000)
+    inv = Transformer.from_crs("EPSG:25830", "EPSG:4326", always_xy=True)
+    w, s = inv.transform(236200, 4080200)
+    e, n = inv.transform(237800, 4080800)
+    bb = BBox(w, s, e, n)
+    tiles = laz_catalog.scan(tmp_path)
+    assert len(tiles) == 3 and (tmp_path / laz_catalog.INDEX_NAME).exists()
+    cov = laz_catalog.coverage(bb, tiles, 25830)
+    assert sorted(Path(f).name for f in cov.files) == ["PNOA_A_HU30.laz", "PNOA_B_HU30.laz"]
+    assert cov.fraction > 0.97
+    # quitando una hoja: cobertura parcial y pista de lo que falta
+    cov2 = laz_catalog.coverage(bb, [t for t in tiles if "_B_" not in t.path], 25830)
+    assert 0.3 < cov2.fraction < 0.7 and "237-4081" in cov2.missing_hint
+    assert laz_catalog.suggested_resolution(25) == 0.5 and laz_catalog.suggested_resolution(10) == 1.0
+
+
+def test_drainage_excludes_stream_not_mound(grid):
+    """Un arroyo encajado no debe salir como «zanja» ni sus orillas como «muro»;
+    un túmulo en la ladera sí debe sobrevivir."""
+    yy, xx = np.mgrid[0:400, 0:400].astype(np.float32)
+    # dos laderas que bajan hacia un valle en x=200 y todo baja hacia el sur
+    dem = 100 + 0.08 * np.abs(xx - 200) - 0.03 * yy
+    dem -= 1.2 * np.exp(-((xx - 200 - 15 * np.sin(yy / 40)) / 3) ** 2)  # cauce sinuoso
+    d = np.hypot(xx - 80, yy - 150)
+    dem += np.clip(1 - (d / 6) ** 2, 0, None)  # túmulo lejos del cauce
+    dem = dem.astype(np.float32)
+    mask, acc = terrain.drainage_mask(dem, RES, 20_000, 15 + 4.0)
+    assert mask[200, 200 + int(15 * np.sin(200 / 40))]  # el cauce está dentro
+    assert not mask[150, 80]                              # el túmulo no
+    lrm = terrain.local_relief_model(dem, RES, 15)
+    feats = detect.relief_anomalies(lrm, grid, slope_deg=terrain.slope(dem, RES))
+    fr = detect.mask_fraction(feats, mask, grid)
+    kept = [f for f, v in zip(feats, fr) if v <= 0.35]
+    assert any(f["properties"]["signo"] == "positivo" and "circular" in f["properties"]["tipo"]
+               for f in kept)
+    assert not any("lineal" in f["properties"]["tipo"] for f in kept)
+
+
+def test_fill_gaps_smooth_has_no_facets():
+    from lidar_explorer.geo import fill_gaps_smooth
+    yy, xx = np.mgrid[0:100, 0:100].astype(np.float32)
+    true = 0.05 * xx + 0.02 * yy
+    a = true.copy()
+    rng = np.random.default_rng(1)
+    a[rng.random(a.shape) < 0.3] = np.nan
+    out = fill_gaps_smooth(a)
+    assert np.isfinite(out).all()
+    assert np.abs(out - true)[5:-5, 5:-5].max() < 0.05
