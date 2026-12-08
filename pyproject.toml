@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "lidar-explorer"
 version = "0.1.0"
 description = "Prospección remota de escritorio: LiDAR + fotografía aérea histórica + capas WMS"
 requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 dependencies = [
   "PySide6>=6.6", "numpy>=1.26", "scipy>=1.11", "scikit-image>=0.22", "rasterio>=1.3",
   "pyproj>=3.6", "shapely>=2.0", "requests>=2.31", "pillow>=10", "laspy[lazrs]>=2.5",
@@ -16,7 +18,11 @@ dependencies = [
 dev = ["pytest", "pyinstaller"]
 
 [dependency-groups]
-dev = ["pytest", "pyinstaller"]
+dev = [
+    "pytest",
+    "pyinstaller",
+    "pytest-cov>=7.1.0",
+]
 
 [project.scripts]
 lidar-explorer-cli = "lidar_explorer.cli:main"
@@ -29,3 +35,11 @@ include = ["lidar_explorer*"]
 
 [tool.setuptools.package-data]
 "lidar_explorer.gui" = ["web/*"]
+
+[tool.coverage.run]
+source = ["lidar_explorer"]
+# la interfaz Qt no tiene tests automáticos: la cobertura mide el análisis
+omit = ["lidar_explorer/gui/*", "lidar_explorer/__main__.py"]
+
+[tool.coverage.report]
+fail_under = 50

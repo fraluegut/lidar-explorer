@@ -1,5 +1,14 @@
 # LiDAR Explorer
 
+**Prospección arqueológica remota con LiDAR y fotografía aérea histórica.**
+
+[![CI](https://github.com/fraluegut/lidar-explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/fraluegut/lidar-explorer/actions/workflows/ci.yml)
+![coverage](https://img.shields.io/badge/coverage-54%25-yellow)
+![plataforma](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux-orange)
+![python](https://img.shields.io/badge/python-3.10%2B-blue)
+![datos](https://img.shields.io/badge/datos-IGN%20%C2%B7%20CNIG%20%C2%B7%20PNOA-8a2be2)
+[![license](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
+
 **Prospección arqueológica desde el ordenador.** Eliges una zona en el mapa y el programa
 busca en el relieve LiDAR y en las fotos aéreas antiguas (desde el vuelo americano de 1956)
 lo que podría ser un yacimiento: túmulos, fosos, recintos, caminos perdidos, filas de
@@ -25,21 +34,77 @@ Funciona en Windows y Linux, con datos públicos de España (IGN, CNIG, PNOA).
 7. [Conseguir el LiDAR de máximo detalle](#7-conseguir-el-lidar-de-máximo-detalle)
 8. [Qué se guarda](#8-qué-se-guarda)
 9. [Preguntas frecuentes](#9-preguntas-frecuentes)
+10. [Ayuda y contacto](#10-ayuda-y-contacto)
 
 ---
 
 ## 1. Instalar y abrir
 
-Necesitas Python 3.10 o superior y [uv](https://docs.astral.sh/uv/). La primera vez uv
-instala todo solo.
+### Qué necesitas
+
+- Windows 10/11 o Linux (también WSL2 en Windows).
+- Unos 2 GB libres (el programa y sus librerías) más espacio para los análisis
+  (cada uno ocupa entre 50 y 500 MB).
+- Conexión a internet: el programa descarga el relieve, las fotos aéreas y OpenStreetMap.
+- **uv**, que se encarga de instalar Python y todo lo demás. No hace falta instalar Python
+  por separado.
+
+### Paso 1: instalar uv (solo la primera vez)
+
+**Windows**: abre *PowerShell* y pega:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+**Linux / WSL**: abre una terminal y pega:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Cierra y vuelve a abrir la terminal para que reconozca el comando `uv`.
+
+### Paso 2: descargar el programa
+
+Con git:
 
 ```bash
 git clone https://github.com/fraluegut/lidar-explorer.git
 cd lidar-explorer
+```
+
+Sin git: en la página del repositorio pulsa **Code → Download ZIP**, descomprímelo y abre
+una terminal dentro de la carpeta `lidar-explorer`.
+
+> El repositorio es privado: tu cuenta de GitHub necesita acceso. Si `git clone` pide
+> usuario y contraseña, usa `gh auth login` (GitHub CLI) o descarga el ZIP desde la web.
+
+### Paso 3: abrir el programa
+
+```bash
 uv run lidar-explorer
 ```
 
-Para abrir directamente un análisis anterior: `uv run lidar-explorer ruta/del/resultado`.
+La primera vez tarda unos minutos porque instala las librerías; las siguientes abre en
+segundos. Para abrir directamente un análisis anterior:
+`uv run lidar-explorer ruta/del/resultado`.
+
+### Actualizar
+
+```bash
+cd lidar-explorer
+git pull
+uv run lidar-explorer
+```
+
+### Comprobar que todo funciona (opcional)
+
+```bash
+uv run pytest
+```
+
+Debe terminar con `passed` y ningún `failed`.
 
 <details>
 <summary>Si usas Linux/WSL como <b>root</b></summary>
@@ -252,6 +317,30 @@ del huso 29 `684-4236 · 685-4236 · 686-4236 · 684-4235 · 685-4235 · 686-423
 vista rápida **3** (sombreado + LRM).
 
 ---
+
+## 10. Ayuda y contacto
+
+¿Algo no funciona o tienes una duda? Escribe a
+**[javierluengogutierrez@gmail.com](mailto:javierluengogutierrez@gmail.com?subject=LiDAR%20Explorer)**.
+
+Para poder ayudarte rápido, incluye:
+
+1. Tu sistema (Windows 10/11, Linux, WSL) y cómo lo abriste (`uv run lidar-explorer`…).
+2. Qué estabas haciendo y qué esperabas que pasara.
+3. El mensaje de error o el **registro** (el cuadro de texto bajo «Analizar zona» en la
+   pestaña *Análisis*): cópialo y pégalo en el correo.
+4. Si es sobre un análisis, la zona (aparece en la pestaña *Análisis*) o el fichero
+   `proyecto.json` de su carpeta.
+
+---
+
+## Licencia
+
+[GPL-3.0-or-later](LICENSE). Puedes usar, estudiar, modificar y compartir el programa; si
+distribuyes una versión modificada, debe seguir siendo libre bajo la misma licencia.
+
+Los datos que descarga (IGN, CNIG, PNOA, OpenStreetMap) tienen sus propias licencias: cita
+la fuente cuando publiques resultados.
 
 ## Más información
 
