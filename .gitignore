@@ -8,3 +8,4 @@ resultados/
 .pytest_cache/
 examples/
 *.egg-info/
+.coverage
