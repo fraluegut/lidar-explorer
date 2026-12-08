@@ -57,6 +57,20 @@ También puedes arrastrar LAZ a la lista de ficheros.
 
 Con LAZ conviene zonas de 1–3 km²: a 0,5 m, 4 km² son 16 Mpx.
 
+### Caso de referencia: El Barrito (Jerez de los Caballeros)
+
+Posible campamento romano detectado con LiDAR (Paniego Díaz 2021, *Revista Onoba* 9,
+223-229, [doi:10.33776/onoba.v9i0.5186](http://dx.doi.org/10.33776/onoba.v9i0.5186)):
+cuadrado de ~460 m de lado, esquinas redondeadas, 21,6 ha, taludes de 8–10 m de ancho,
+en dehesa, ~4 km al SE de Oliva de la Frontera (paraje en 38.2434, -6.8821). El autor usó
+MDT de suelo PNOA + sombreado multidireccional con LRM al 35 % (preset **3** del estudio) y
+lo comprobó en los vuelos de 1956 y 1981-86 y en campo.
+
+El MDT05 en línea no basta (5 m, alisado): hacen falta las hojas LAZ PNOA del huso 29
+`684-4236 · 685-4236 · 686-4236 · 684-4235 · 685-4235 · 686-4235`
+(asistente «Descargar LiDAR de esta zona») y analizar la zona
+`--bbox -6.8930 38.2370 -6.8720 38.2520 --dem local_laz`.
+
 ### Ejemplo: Sierra de Gibalbín (El Cuervo – Jerez)
 
 ```bash
@@ -194,6 +208,12 @@ En la carpeta de salida (`~/LidarExplorer/AAAAMMDD_HHMMSS_nombre/`):
   muros ahí), filtrado por área y pendiente,
   clasificación por forma: *circular* (túmulo/hoyo), *lineal* (muro/zanja/camino),
   *rectangular* (posible estructura), *irregular*.
+- **Recintos rectilíneos** (campamentos, recintos): crestas y surcos tenues del LRM →
+  esqueleto → tramos rectos (Hough probabilística, se unen los colineales) → esquinas en
+  ángulo recto con tolerancia para esquinas redondeadas. La **anchura** separa un talud
+  (≥ 4 m) de una linde o pared (1–2 m); las lindes estrechas dan la orientación del
+  parcelario y el recinto que la sigue puntúa la mitad. 2 lados («L») puntúan poco, 3–4
+  lados mucho. No se recortan por el máximo de candidatos.
 - **Recintos circulares**: transformada de Hough sobre bordes del LRM (radios 6–60 m).
 - **Cambios foto histórica → actual**: igualado de histograma, corregistro subpíxel por correlación
   de fase (corrige errores de georreferenciación de varios metros), mapa de disimilitud estructural (SSIM)

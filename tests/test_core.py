@@ -277,3 +277,39 @@ def test_osm_infrastructure_mask(grid):
     assert counts == {"rail": 1}
     assert m[200, 50] and m[200 + 20, 50] and not m[200 + 40, 50]
     assert not m[50, 200]
+
+
+def _camp_dem(n=800, side=300.0, rot=30.0, agger_w=8.0, h=0.5, seed=0):
+    """Ladera con un recinto cuadrado de esquinas redondeadas (talud ancho y bajo)
+    y una retícula de lindes estrechas alineadas con los ejes (parcelario)."""
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    dem = 300 + 0.03 * xx + 0.01 * yy + np.random.default_rng(seed).normal(0, 0.04, (n, n))
+    th = np.radians(rot)
+    u = (xx - n / 2) * np.cos(th) + (yy - n / 2) * np.sin(th)
+    v = -(xx - n / 2) * np.sin(th) + (yy - n / 2) * np.cos(th)
+    r = 30.0  # radio de las esquinas
+    qx, qy = np.abs(u) - (side / 2 - r), np.abs(v) - (side / 2 - r)
+    outside = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0)
+    d = np.abs(outside - r)  # distancia al perímetro redondeado
+    dem += h * np.exp(-(d / (agger_w / 2.5)) ** 2)
+    for k in range(50, n, 150):  # lindes: 1,5 m de ancho, 0,4 m de alto
+        dem += 0.4 * np.exp(-((xx - k) / 0.6) ** 2) + 0.4 * np.exp(-((yy - k) / 0.6) ** 2)
+    return dem.astype(np.float32)
+
+
+def test_rectilinear_enclosure_found_and_parcels_ranked_lower():
+    n = 800
+    g = Grid(CRS.from_epsg(25830), from_origin(500000, 4600800, 1.0, 1.0), n, n)
+    dem = _camp_dem(n)
+    lrm = terrain.local_relief_model(dem, 1.0, 15)
+    feats = detect.rectilinear_enclosures(lrm, g)
+    assert feats, "no encuentra ningún recinto"
+    top = feats[0]["properties"]
+    assert top["lados"] >= 3
+    assert 4 <= top["anchura_talud_m"] <= 14
+    assert abs(top["orientacion_deg"] - 30) < 6 or abs(top["orientacion_deg"] - 30) > 84
+    assert 200 <= top["lado_max_m"] <= 330
+    assert top.get("sigue_parcelario") == "no"
+    # las parcelas (estrechas y alineadas con el parcelario) no deben superarlo
+    for f in feats[1:]:
+        assert f["properties"]["score"] < top["score"]

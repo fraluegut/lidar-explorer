@@ -55,8 +55,8 @@ const PRESETS = [
     set: { alt: 35, z: 1.5, layers: {
       svf: { on: true }, openpos: { on: true, blend: 1, op: 0.5 },
       slope: { on: true, blend: 1, op: 0.5 }, hs: { on: true, blend: 3, op: 0.55 } } } },
-  { key: "3", name: "Microrrelieve LRM", desc: "Rojo arriba / azul abajo sobre sombreado neutro",
-    set: { z: 2, layers: { multihs: { on: true }, lrm: { on: true, blend: 1, op: 0.9 } } } },
+  { key: "3", name: "Sombreado + LRM (RVT)", desc: "Sombreado multidireccional con el relieve local al 35 %: la vista con la que se han detectado campamentos romanos (p. ej. El Barrito, Paniego 2021)",
+    set: { layers: { multihs: { on: true }, lrm: { on: true, blend: 0, op: 0.35 } } } },
   { key: "4", name: "Fosos y caminos hundidos", desc: "SVF + apertura negativa con contraste alto",
     set: { contrast: 1.3, layers: { svf: { on: true, lo: 0.25 }, openneg: { on: true, blend: 1, op: 0.75 } } } },
   { key: "5", name: "Túmulos y muros", desc: "Apertura positiva + LRM fino + sombra suave",

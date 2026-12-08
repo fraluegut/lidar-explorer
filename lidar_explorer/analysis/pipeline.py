@@ -41,6 +41,7 @@ class AnalysisParams:
     min_area_m2: float = 20.0
     max_area_m2: float = 20000.0
     detect_rings: bool = True
+    detect_enclosures: bool = True    # recintos de lados rectos (campamentos, recintos)
     historic_layers: list[str] = field(default_factory=lambda: list(config.DEFAULT_HISTORIC))
     reference_layer: str = config.REFERENCE_ORTHO
     ortho_res: float = 1.0
@@ -213,6 +214,16 @@ class Pipeline:
                                         slope_deg=slp, min_amp_m=p.min_amplitude_m,
                                         border_m=p.lrm_radius_m)
         self.msg(f"{len(feats)} anomalías de relieve")
+        if p.detect_enclosures:
+            self.msg("Buscando recintos rectilíneos (lados rectos en ángulo recto)")
+            excl = drain if drain is not None else None
+            if infra is not None:
+                excl = infra if excl is None else (excl | infra)
+            encl = detect.rectilinear_enclosures(lrm, grid, exclude=excl)
+            self.msg(f"{len(encl)} recintos rectilíneos "
+                     f"({sum(1 for f in encl if f['properties'].get('sigue_parcelario') == 'no')} "
+                     "con orientación distinta del parcelario)")
+            feats += encl
         if p.detect_rings:
             self.msg("Buscando estructuras circulares (Hough)")
             rings = detect.ring_structures(lrm, grid)
@@ -273,7 +284,9 @@ class Pipeline:
             fr = detect.mask_fraction(feats, mask, grid)
             keep, n0 = [], len(discarded)
             for f, v in zip(feats, fr):
-                if v > thr:
+                # un recinto es un polígono grande que puede contener un arroyo o un camino;
+                # sus lados ya se buscaron fuera de esas máscaras
+                if v > thr and not f["properties"]["tipo"].startswith("recinto rectilíneo"):
                     f["properties"]["descartado"] = f"{why} ({v:.0%})"
                     discarded.append(f)
                 else:
@@ -286,11 +299,16 @@ class Pipeline:
         self._fuse(feats, grid, change_maps, mark_maps)
         feats.sort(key=lambda f: -f["properties"].get("score_total", 0))
         if p.max_candidates and len(feats) > p.max_candidates:
-            for f in feats[p.max_candidates:]:
+            # los recintos rectilíneos son pocos y lo más buscado: no se recortan
+            is_encl = [f["properties"]["tipo"].startswith("recinto rectilíneo") for f in feats]
+            rest = [f for f, e in zip(feats, is_encl) if not e]
+            encl = [f for f, e in zip(feats, is_encl) if e]
+            cut = max(0, p.max_candidates - len(encl))
+            for f in rest[cut:]:
                 f["properties"]["descartado"] = "fuera de los mejores"
             self.msg(f"Se muestran los {p.max_candidates} mejores de {len(feats)}")
-            discarded += feats[p.max_candidates:]
-            feats = feats[:p.max_candidates]
+            discarded += rest[cut:]
+            feats = sorted(encl + rest[:cut], key=lambda f: -f["properties"].get("score_total", 0))
         for i, f in enumerate(feats, 1):
             f["properties"]["id"] = i
         self.features = feats

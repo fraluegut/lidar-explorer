@@ -125,9 +125,16 @@ def vat_composite(hs: np.ndarray, slp: np.ndarray, svf: np.ndarray, opn: np.ndar
 
 
 def quantization(dem: np.ndarray) -> float:
-    """Fracción de celdas con valor entero exacto (indicador de MDT escalonado)."""
+    """Exceso de celdas cerca de un entero (indicador de MDT escalonado), 0..1.
+
+    El MDT05 que sirve el IGN viene redondeado al metro y, tras reproyectarlo, los
+    valores quedan *cerca* de enteros (292,999…) sin serlo: se mira ±0,05 m. Con alturas
+    reales esa franja recoge el 10 % de las celdas; se devuelve el exceso sobre eso."""
     v = dem[np.isfinite(dem)]
-    return float(np.mean(np.abs(v - np.round(v)) < 1e-3)) if v.size else 0.0
+    if not v.size:
+        return 0.0
+    near = float(np.mean(np.abs(v - np.round(v)) < 0.05))
+    return max(0.0, (near - 0.10) / 0.90)
 
 
 def dequantize(dem: np.ndarray, res: float, sigma_m: float = 7.5) -> np.ndarray:

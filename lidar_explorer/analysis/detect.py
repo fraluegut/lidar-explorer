@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 from pyproj import Transformer
 from scipy import ndimage
+from shapely.geometry import MultiPoint
 from skimage import feature, measure, morphology, transform
 
 from ..geo import Grid
@@ -219,3 +220,205 @@ def mask_fraction(feats: list[dict], mask: np.ndarray, grid: Grid) -> list[float
             continue
         out.append(float(mask[r0:r1, c0:c1][inside].mean()) if inside.any() else 0.0)
     return out
+
+
+# ------------------------------------------------------------ recintos rectilíneos
+def _merge_collinear(segs: list[dict], ang_tol: float, off_tol: float, gap_tol: float) -> list[dict]:
+    """Une tramos casi colineales (mismo ángulo, sobre la misma recta, huecos cortos)."""
+    segs = [dict(s) for s in segs]
+    changed = True
+    while changed:
+        changed = False
+        out: list[dict] = []
+        while segs:
+            a = segs.pop()
+            i = 0
+            while i < len(segs):
+                b = segs[i]
+                d_ang = abs((a["ang"] - b["ang"] + 90) % 180 - 90)
+                if d_ang > ang_tol or a["sign"] != b["sign"]:
+                    i += 1
+                    continue
+                u = np.array([np.cos(np.radians(a["ang"])), np.sin(np.radians(a["ang"]))])
+                nrm = np.array([-u[1], u[0]])
+                p0 = a["p0"]
+                offs = [abs(float(np.dot(q - p0, nrm))) for q in (b["p0"], b["p1"])]
+                if max(offs) > off_tol:
+                    i += 1
+                    continue
+                ta = sorted([0.0, float(np.dot(a["p1"] - p0, u))])
+                tb = sorted(float(np.dot(q - p0, u)) for q in (b["p0"], b["p1"]))
+                gap = max(tb[0] - ta[1], ta[0] - tb[1], 0.0)
+                if gap > gap_tol:
+                    i += 1
+                    continue
+                t0, t1 = min(ta[0], tb[0]), max(ta[1], tb[1])
+                la, lb = a["len"], b["len"]
+                a = {"p0": p0 + u * t0, "p1": p0 + u * t1, "ang": a["ang"], "len": t1 - t0,
+                     "width": (a["width"] * la + b["width"] * lb) / (la + lb), "sign": a["sign"]}
+                segs.pop(i)
+                changed = True
+            out.append(a)
+        segs = out
+    return segs
+
+
+def _line_intersection(a: dict, b: dict):
+    d1, d2 = a["p1"] - a["p0"], b["p1"] - b["p0"]
+    den = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(den) < 1e-9:
+        return None
+    t = ((b["p0"][0] - a["p0"][0]) * d2[1] - (b["p0"][1] - a["p0"][1]) * d2[0]) / den
+    return a["p0"] + t * d1
+
+
+def rectilinear_enclosures(lrm: np.ndarray, grid: Grid, *, min_side_m: float = 60.0,
+                           max_side_m: float = 900.0, agger_width_m: float = 4.0,
+                           k_sigma: float = 0.8, corner_gap_m: float = 45.0,
+                           exclude: np.ndarray | None = None, halo_m: float = 15.0) -> list[dict]:
+    """Recintos de lados rectos con esquinas en ángulo recto (campamentos, recintos).
+
+    Estrategia de la detección visual de campamentos romanos con LiDAR (p. ej. El
+    Barrito, Paniego 2021: cuadrado de 460 m, esquinas redondeadas, taludes de 8–10 m
+    de ancho y pocos decímetros de alto, orientación ajena al parcelario):
+      1. crestas (talud/agger) y surcos (foso) del LRM suavizado, umbral bajo porque son tenues;
+      2. esqueleto + Hough probabilística → tramos rectos; se unen los colineales;
+      3. esquinas: pares de tramos casi perpendiculares cuyos extremos se acercan
+         (tolerancia amplia: esquinas redondeadas);
+      4. la ANCHURA separa un talud (≥ ~4 m) de una linde o pared de parcela (1–2 m);
+      5. las lindes estrechas dan la orientación del parcelario: el recinto que la sigue
+         puntúa menos (lo más probable es que sea una parcela).
+    """
+    res = grid.res
+    sm = ndimage.gaussian_filter(lrm, max(1.0, 2.0 / res))
+    sig = robust_sigma(sm)
+    fine = ndimage.gaussian_filter(lrm, 0.7)  # para medir anchuras sin ensancharlas
+    fsig = robust_sigma(fine)
+    # el LRM pone a cada lado de una cresta un «surco» falso (y al revés), más débil que
+    # ella: se quita lo que no llega a la mitad de la estructura de signo contrario vecina
+    size = 2 * max(1, int(halo_m / res)) + 1
+    peak = {sg: ndimage.maximum_filter(np.clip(sm * sg, 0, None), size=size) for sg in (1, -1)}
+    segs: list[dict] = []
+    for sign in (1, -1):
+        m = (sm * sign > k_sigma * sig) & (sm * sign > 0.5 * peak[-sign])
+        if exclude is not None:
+            m &= ~exclude
+        m = ndimage.binary_opening(m, structure=morphology.disk(1))
+        if not m.any():
+            continue
+        half = ndimage.distance_transform_edt(fine * sign > k_sigma * fsig) * res
+        sk = morphology.skeletonize(m)
+        lines = transform.probabilistic_hough_line(
+            sk, threshold=10, line_length=max(5, int(min_side_m * 0.4 / res)),
+            line_gap=max(2, int(12 / res)), rng=0)
+        for (x0, y0), (x1, y1) in lines:
+            n = max(2, int(np.hypot(x1 - x0, y1 - y0)))
+            cc = np.clip(np.round(np.linspace(x0, x1, n)).astype(int), 0, m.shape[1] - 1)
+            rr = np.clip(np.round(np.linspace(y0, y1, n)).astype(int), 0, m.shape[0] - 1)
+            p0 = np.array([x0, y0], float) * res
+            p1 = np.array([x1, y1], float) * res
+            segs.append({"p0": p0, "p1": p1, "len": float(np.hypot(*(p1 - p0))),
+                         "ang": float(np.degrees(np.arctan2(y1 - y0, x1 - x0)) % 180),
+                         "width": float(2 * np.median(half[rr, cc])), "sign": sign})
+    if not segs:
+        return []
+    segs = _merge_collinear(segs, ang_tol=4.0, off_tol=6.0, gap_tol=40.0)
+    # orientación del parcelario: tramos estrechos (lindes, paredes), ángulo módulo 90
+    narrow = [s for s in segs if s["width"] < agger_width_m * 0.6 and s["len"] >= 30]
+    parcel_ang = None
+    if sum(s["len"] for s in narrow) > 200:
+        hist = np.zeros(90)
+        for s in narrow:
+            hist[int(s["ang"]) % 90] += s["len"]
+        hist = ndimage.convolve1d(hist, np.ones(5), mode="wrap")
+        parcel_ang = float(np.argmax(hist))
+    # solo los tramos anchos (taludes, fosos) forman recintos; las lindes estrechas no
+    long_ = [s for s in segs if min_side_m <= s["len"] <= max_side_m * 1.2
+             and s["width"] >= agger_width_m * 0.75]
+    # esquinas
+    n = len(long_)
+    adj: dict[int, set[int]] = {i: set() for i in range(n)}
+    corners: dict[tuple[int, int], np.ndarray] = {}
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = long_[i], long_[j]
+            if a["sign"] != b["sign"] or abs(abs(a["ang"] - b["ang"]) - 90) > 10:
+                continue
+            x = _line_intersection(a, b)
+            if x is None:
+                continue
+            da = min(np.hypot(*(x - a["p0"])), np.hypot(*(x - a["p1"])))
+            db = min(np.hypot(*(x - b["p0"])), np.hypot(*(x - b["p1"])))
+            if da <= corner_gap_m and db <= corner_gap_m:
+                adj[i].add(j)
+                adj[j].add(i)
+                corners[(i, j)] = x
+    tr = Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True)
+    seen: set[int] = set()
+    feats = []
+    for i in range(n):
+        if i in seen or not adj[i]:
+            continue
+        comp, stack = set(), [i]
+        while stack:
+            k = stack.pop()
+            if k in comp:
+                continue
+            comp.add(k)
+            stack.extend(adj[k] - comp)
+        seen |= comp
+        # un recinto tiene una sola orientación (módulo 90°): fuera lo que no encaja
+        a90 = np.array([long_[k]["ang"] % 90 for k in comp])
+        ref = float(np.degrees(np.angle(np.mean(np.exp(1j * np.radians(a90) * 4)))) / 4) % 90
+        comp = {k for k in comp
+                if abs((long_[k]["ang"] - ref + 45) % 90 - 45) <= 8}
+        if len(comp) < 2:
+            continue
+        members = [long_[k] for k in comp]
+        pts = [p for s in members for p in (s["p0"], s["p1"])]
+        pts += [x for (a, b), x in corners.items() if a in comp and b in comp]
+        pts = np.array(pts)
+        ext = pts.max(0) - pts.min(0)
+        if ext.max() > max_side_m * 1.5:
+            continue
+        hull = MultiPoint([tuple(p) for p in pts]).convex_hull
+        if hull.geom_type != "Polygon" or hull.area < min_side_m ** 2 * 0.5:
+            continue
+        n_sides = min(len(members), 4)
+        width = float(np.average([s["width"] for s in members], weights=[s["len"] for s in members]))
+        width_f = float(np.clip((width - 2.0) / max(agger_width_m - 2.0, 0.5), 0, 1))
+        ang = ref
+        follows = None
+        orient_f = 1.0
+        if parcel_ang is not None:
+            d = abs((ang - parcel_ang + 45) % 90 - 45)
+            follows = d < 6
+            orient_f = 0.5 if follows else 1.0
+        # una «L» (2 lados) suele ser la esquina de una parcela; 3–4 lados ya es un recinto
+        score = (0.15 + 0.85 * (n_sides - 1) / 3) * (0.35 + 0.65 * width_f) * orient_f
+        hx, hy = np.asarray(hull.exterior.coords).T
+        xs = grid.transform.c + hx
+        ys = grid.transform.f - hy
+        lon, lat = tr.transform(xs, ys)
+        ring = [[round(float(a), 7), round(float(b), 7)] for a, b in zip(lon, lat)]
+        props = {
+            "origen": "LiDAR",
+            "tipo": "recinto rectilíneo: posible campamento/recinto",
+            "signo": "positivo" if sum(s["sign"] * s["len"] for s in members) > 0 else "negativo",
+            "lados": len(members),
+            "lado_max_m": round(max(s["len"] for s in members), 0),
+            "anchura_talud_m": round(width, 1),
+            "orientacion_deg": round(ang, 0),
+            "area_m2": round(hull.area, 0),
+            "score": round(score, 3),
+        }
+        if follows is not None:
+            props["sigue_parcelario"] = "sí" if follows else "no"
+        feats.append((hull, _feature(ring, props)))
+    # sin duplicados: si dos recintos se solapan mucho, queda el de más puntuación
+    feats.sort(key=lambda hf: (-hf[1]["properties"]["score"], -hf[0].area))
+    kept: list = []
+    for hull, f in feats:
+        if all(hull.intersection(h).area < 0.5 * min(hull.area, h.area) for h, _ in kept):
+            kept.append((hull, f))
+    return [f for _, f in kept]
