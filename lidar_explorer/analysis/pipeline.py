@@ -16,7 +16,12 @@ from ..geo import BBox, Raster
 from ..render import colorize, write_web_overlay
 from ..sources.dem import get_dem
 from ..sources.imagery import fetch_wms
-from . import change, detect, paths, terrain
+from . import change, detect, paths, terrain, trees
+
+
+def ndimage_closing(m: np.ndarray) -> np.ndarray:
+    from scipy import ndimage
+    return ndimage.binary_closing(m, iterations=2)
 
 
 class Cancelled(Exception):
@@ -40,6 +45,7 @@ class AnalysisParams:
     old_year: int = 1960              # lo visible en fotos anteriores pesa más
     recent_after: int = 2005          # ignora obras posteriores a este año (0 = no)
     detect_paths: bool = True         # caminos del relieve: actuales frente a antiguos
+    detect_trees: bool = True         # árboles viejos/desaparecidos, plantaciones y filas
     min_area_m2: float = 20.0
     max_area_m2: float = 20000.0
     detect_rings: bool = True
@@ -248,6 +254,8 @@ class Pipeline:
         change_maps: dict[str, np.ndarray] = {}
         mark_maps: dict[str, np.ndarray] = {}
         old_marks: dict[str, tuple[np.ndarray, int]] = {}
+        photo_pts: dict[int, dict] = {}     # año → copas vistas en esa foto
+        crown_masks: dict[str, np.ndarray] = {}
         recent = None
         ogrid = None
         layers = [l for l in p.historic_layers if l in config.OVERLAY_BY_ID]
@@ -314,6 +322,13 @@ class Pipeline:
                                  colorize(marks, "gray", symmetric=True), ogrid, Raster(marks, ogrid))
                 change_maps[lid] = ch
                 mark_maps[lid] = marks
+                if p.detect_trees:
+                    # copas en la foto (alineada): para la historia de cada árbol y para que
+                    # una copa no cuente como «marca» de yacimiento
+                    ev = trees.photo_evidence(res_c["old_aligned"], valid, ogrid)
+                    photo_pts[self._year(lid)] = ev
+                    crown_masks[lid] = trees.crown_mask(ev, ogrid)
+                    self.msg(f"  {len(ev['x'])} copas de árbol en {lay['name']}")
                 if self._is_old(lid):
                     old_marks[lid] = (marks, self._year(lid))
                 feats += detect.regions_from_map(
@@ -323,6 +338,24 @@ class Pipeline:
 
         if p.detect_paths:
             self._paths(lidar_paths, osm_paths, grid, old_marks, ogrid, recent)
+        veg = dem_r.meta.get("veg_height")
+        if p.detect_trees and (veg is not None or photo_pts):
+            self._trees(veg, grid, photo_pts, osm_paths)
+        if veg is not None and feats:
+            # bajo arbolado llegan pocos puntos al suelo: el relieve es en parte interpolado
+            canopy = ndimage_closing(veg > 2.0)
+            rgba = np.zeros(canopy.shape + (4,), np.uint8)
+            rgba[canopy] = (46, 125, 50, 90)
+            self.add_overlay("arbolado", "Arbolado (relieve menos fiable)", "LiDAR / relieve",
+                             rgba, grid, Raster(veg, grid))
+            fr = detect.mask_fraction(feats, canopy, grid)
+            n_c = 0
+            for f, v in zip(feats, fr):
+                if v > 0.5 and not f["properties"].get("origen", "").startswith("Cambio"):
+                    f["properties"]["bajo_arbolado"] = f"{v:.0%}"
+                    f["properties"]["score"] = round(f["properties"].get("score", 0) * 0.7, 3)
+                    n_c += 1
+            self.msg(f"  {n_c} candidatos bajo arbolado (puntúan menos)")
 
         discarded: list[dict] = []
         for mask, mgrid, why, thr in ((drain, grid, "cauce/agua/sin suelo", 0.35),
@@ -345,7 +378,7 @@ class Pipeline:
 
         # ---------------------------------------------------- fusión de evidencias
         self.msg("Cruzando evidencias LiDAR + fotos históricas", 0.92)
-        self._fuse(feats, grid, change_maps, mark_maps)
+        self._fuse(feats, grid, change_maps, mark_maps, crown_masks)
         feats.sort(key=lambda f: -f["properties"].get("score_total", 0))
         if p.max_candidates and len(feats) > p.max_candidates:
             # los recintos rectilíneos son pocos y lo más buscado: no se recortan
@@ -377,7 +410,7 @@ class Pipeline:
         self.msg(f"Terminado en {time.time() - t0:.0f} s: {len(feats)} candidatos", 1.0)
         return manifest
 
-    def _fuse(self, feats, grid, change_maps, mark_maps):
+    def _fuse(self, feats, grid, change_maps, mark_maps, crown_masks=None):
         """Añade a cada candidato el apoyo de otras fuentes y un score_total."""
         from affine import Affine
         from pyproj import Transformer
@@ -434,6 +467,9 @@ class Pipeline:
                             bonus += 0.1
                 if m.sum() >= 3 and ring.sum() >= 3:
                     for lid, mk in mark_maps.items():
+                        cm = (crown_masks or {}).get(lid)
+                        if cm is not None and cm[r0:r1, c0:c1][m].mean() > 0.4:
+                            continue   # es la copa de un árbol en esa foto, no una marca
                         sub = mk[r0:r1, c0:c1]
                         # marca = el candidato se distingue de su entorno inmediato en la foto
                         # (no basta con que la foto tenga textura, eso pasa en cualquier campo)
@@ -476,13 +512,32 @@ class Pipeline:
             self._vector(slug, f"Caminos LiDAR: {cls}", color, fs, visible=not cls.startswith("actual"))
         self._vector("osm_caminos", "Caminos y carreteras actuales (OSM)", "#29b6f6", osm_paths)
 
-    def _vector(self, vid: str, name: str, color: str, feats: list[dict], visible=False):
+    def _trees(self, veg, grid, photo_pts, osm_paths):
+        self.msg("Árboles: copas LiDAR, historia en las fotos, plantaciones y filas", 0.91)
+        layers = trees.analyze(veg, grid, photo_pts, osm_paths, self.p.old_year)
+        names = {
+            "viejo": (f"Árboles viejos (ya en fotos antes de {self.p.old_year})", True),
+            "desaparecido": ("Árboles desaparecidos (en foto antigua, hoy no)", True),
+            "reciente": ("Árboles recientes / sin foto antigua", False),
+            "plantación": ("Plantaciones regulares (hoy y antiguas)", True),
+            "alineación antigua": ("Filas de árboles antiguas: lindes o caminos", True),
+            "alineación junto a camino actual": ("Filas de árboles junto a camino actual", False),
+            "alineación sin datar": ("Filas de árboles sin datar", False),
+        }
+        for k, fs in layers.items():
+            name, vis = names[k]
+            self.msg(f"  {name}: {len(fs)}")
+            vid = "arb_" + "".join(c if c.isalnum() else "_" for c in k)
+            self._vector(vid, f"Árboles: {name}", trees.COLORS[k], fs, visible=vis, group="Árboles")
+
+    def _vector(self, vid: str, name: str, color: str, feats: list[dict], visible=False,
+                group: str = "Caminos"):
         if not feats:
             return
         fn = f"{vid}.geojson"
         (self.out / fn).write_text(json.dumps(
             {"type": "FeatureCollection", "features": feats}, ensure_ascii=False))
-        self.vectors.append({"id": vid, "name": name, "group": "Caminos", "file": fn,
+        self.vectors.append({"id": vid, "name": name, "group": group, "file": fn,
                              "color": color, "visible": visible})
 
     def _year(self, lid: str) -> int:

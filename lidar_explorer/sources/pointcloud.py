@@ -13,6 +13,7 @@ from ..geo import Grid, Raster, fill_gaps_smooth, fill_nodata
 
 GROUND = 2
 NOISE = (7, 18)
+VEGETATION = (3, 4, 5)
 
 
 def laz_crs(path: str | Path) -> CRS | None:
@@ -48,6 +49,7 @@ def load_laz_dtm(files: list[str | Path], grid: Grid,
     g_cnt = np.zeros(n_cells, np.int64)
     a_min = np.full(n_cells, np.inf)
     a_max = np.full(n_cells, -np.inf)
+    v_max = np.full(n_cells, -np.inf)   # copa más alta de vegetación (sin edificios)
     total = 0
     left, _, _, top = grid.bounds
     res = grid.res
@@ -78,6 +80,9 @@ def load_laz_dtm(files: list[str | Path], grid: Grid,
                 total += idx.size
                 np.minimum.at(a_min, idx, zz)
                 np.maximum.at(a_max, idx, zz)
+                vm = np.isin(cc, VEGETATION)
+                if vm.any():
+                    np.maximum.at(v_max, idx[vm], zz[vm])
                 gm = cc == GROUND
                 if gm.any():
                     g_sum += np.bincount(idx[gm], weights=zz[gm], minlength=n_cells)
@@ -98,7 +103,13 @@ def load_laz_dtm(files: list[str | Path], grid: Grid,
     dtm = fill_gaps_smooth(dtm)
     dsm = fill_nodata(dsm.reshape(H, W).astype(np.float32))
     density = (g_cnt.reshape(H, W) / (res * res)).astype(np.float32)
+    has_veg = np.isfinite(v_max)
+    veg = None
+    if has_veg.any():
+        # altura de la vegetación sobre el suelo; 0 donde no hay puntos de vegetación
+        veg = np.where(has_veg, v_max, -np.inf).reshape(H, W)
+        veg = np.clip(veg - dtm, 0, None).astype(np.float32)
     return Raster(dtm, grid, meta={
         "source": f"LiDAR local ({len(files)} ficheros, {total:,} puntos)",
-        "dsm": dsm, "ground_density": density, "empty_fraction": empty,
+        "dsm": dsm, "ground_density": density, "empty_fraction": empty, "veg_height": veg,
     })

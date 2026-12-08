@@ -32,12 +32,14 @@ def main(argv=None):
     ap.add_argument("--recent-after", type=int, default=2005,
                     help="ignora obras posteriores a este año (0 = no)")
     ap.add_argument("--no-paths", action="store_true", help="no buscar caminos")
+    ap.add_argument("--no-trees", action="store_true", help="no analizar árboles")
     a = ap.parse_args(argv)
     params = AnalysisParams(
         dem_source=a.dem, dem_files=a.files, dem_res=a.res, lrm_radius_m=a.lrm,
         svf_radius_m=a.svf, sensitivity_sigma=a.sigma, historic_layers=a.historic,
         ortho_res=a.ortho_res, detect_rings=not a.no_rings, name=a.name,
-        recent_after=a.recent_after, detect_paths=not a.no_paths)
+        recent_after=a.recent_after, detect_paths=not a.no_paths,
+        detect_trees=not a.no_trees)
     pl = Pipeline(BBox(*a.bbox), params, a.out)
     man = pl.run()
     print(f"\nResultados en: {pl.out}\nInforme: {pl.out / 'informe.html'}")

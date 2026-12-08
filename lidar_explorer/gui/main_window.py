@@ -305,6 +305,12 @@ class MainWindow(QMainWindow):
                                  "amarillo si siguen en uso (OSM), naranja si se ven en fotos "
                                  "antiguas, morado si solo los ve el LiDAR")
         ef.addRow(self.ck_paths)
+        self.ck_trees = QCheckBox("Árboles: viejos, desaparecidos, plantaciones y filas", checked=True)
+        self.ck_trees.setToolTip(
+            "Copas de árbol en el LiDAR y en las fotos antiguas. Las filas de árboles viejos "
+            "suelen marcar lindes y caminos antiguos; las copas de 1956 dejan de contar como "
+            "marcas; bajo arbolado el relieve es menos fiable y puntúa menos")
+        ef.addRow(self.ck_trees)
         lay.addWidget(ess)
 
         self.btn_adv = QPushButton("▸ Opciones avanzadas")
@@ -611,7 +617,7 @@ class MainWindow(QMainWindow):
             max_candidates=self.sp_maxc.value(), exclude_infrastructure=self.ck_infra.isChecked(),
             recent_after=(0 if self.sp_recent.value() == self.sp_recent.minimum()
                           else self.sp_recent.value()),
-            detect_paths=self.ck_paths.isChecked(),
+            detect_paths=self.ck_paths.isChecked(), detect_trees=self.ck_trees.isChecked(),
             max_area_m2=self.sp_maxarea.value(), detect_rings=self.ck_rings.isChecked(),
             historic_layers=hist, ortho_res=self.sp_ortho.value(),
             change_threshold=self.sp_change.value(), name=self.ed_name.text().strip(),

@@ -244,6 +244,21 @@ En la carpeta de salida (`~/LidarExplorer/AAAAMMDD_HHMMSS_nombre/`):
   Los caminos de OSM se dibujan en azul para comparar. Capas `caminos_*.geojson` y
   `osm_caminos.geojson`. Las lindes de parcela y los bordes de cantera también dan líneas
   moradas: compara con la foto.
+- **Árboles** (botón «🌳 Árboles» o tecla **T**; solo con LAZ para los de hoy):
+  - copas una a una desde la vegetación clasificada del LiDAR (clases 3–5): altura y
+    diámetro de copa;
+  - copas en cada foto histórica (manchas oscuras compactas de 3–12 m) y masa arbolada
+    (en el bosque cerrado de 1956 no se separan copas, pero se ve la mancha oscura);
+  - historia de cada árbol: **viejo** (ya en una foto anterior a 1960), **desaparecido**
+    (en la foto antigua y hoy no), **reciente**;
+  - **plantaciones regulares** (olivar, frutal, chopera; hoy y antiguas): vecinos a
+    distancias parecidas *y* en dos direcciones perpendiculares; un bosque natural no;
+  - **filas de árboles** fuera de plantaciones: al menos 5 árboles alineados a ±2,5 m, sin
+    huecos de más de 20 m y con muchos menos árboles en bandas paralelas a ±7 y ±14 m (así
+    no sale cualquier recta dentro de un bosque). Si la mitad son viejos o desaparecidos y
+    no van junto a un camino actual: **fila antigua, probable linde o camino**.
+  Además las copas de las fotos ya no cuentan como «marcas» de yacimiento, y los candidatos
+  bajo arbolado (relieve en parte interpolado) puntúan un 30 % menos (capa «Arbolado»).
 - **Ignorar obras recientes** («Ignorar obras posteriores a», 2005 por defecto): se descarga la
   ortofoto más reciente anterior a ese año (PNOA 2004, SIGPAC 2000…) y se compara con la
   actual por color y textura a escala de 8 m; las manchas ≥ 1000 m² que cambiaron (naves,

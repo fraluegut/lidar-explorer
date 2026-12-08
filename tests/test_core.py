@@ -380,3 +380,52 @@ def test_sheet_status_green_have_red_missing():
     e, n = tr.transform(501800, 4600800)
     st = lc.sheet_status(BBox(w, s, e, n), [t], epsg)
     assert {x["key"]: x["have"] for x in st} == {"500-4601": True, "501-4601": False}
+
+
+def test_lidar_trees_counts_crowns():
+    from lidar_explorer.analysis import trees
+    n = 200
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    veg = np.zeros((n, n), np.float32)
+    centers = [(40, 40), (40, 120), (150, 80), (100, 170)]
+    for r, c in centers:
+        veg = np.maximum(veg, 6 * np.clip(1 - np.hypot(yy - r, xx - c) / 4, 0, None))
+    g = Grid(CRS.from_epsg(25830), from_origin(500000, 4600200, 1.0, 1.0), n, n)
+    t = trees.lidar_trees(veg, g)
+    assert len(t["x"]) == 4
+    assert np.all((t["d"] > 4) & (t["d"] < 10)) and np.all(t["h"] > 4)
+
+
+def test_plantation_grid_vs_natural_wood():
+    from lidar_explorer.analysis import trees
+    rng = np.random.default_rng(0)
+    gx, gy = np.meshgrid(np.arange(0, 200, 7.0), np.arange(0, 200, 7.0))
+    gx, gy = gx.ravel() + rng.normal(0, 0.4, gx.size), gy.ravel() + rng.normal(0, 0.4, gy.size)
+    # bosque natural: mismo número de árboles, sin rejilla (separación mínima 4 m)
+    pts = []
+    while len(pts) < gx.size:
+        p = rng.uniform(400, 600, 2)
+        if all(np.hypot(*(p - q)) > 4.5 for q in pts[-200:]):
+            pts.append(p)
+    wx, wy = np.array(pts).T
+    m, polys = trees.plantations(np.r_[gx, wx], np.r_[gy, wy])
+    assert m[:gx.size].mean() > 0.8 and m[gx.size:].mean() < 0.2 and len(polys) == 1
+
+
+def test_tree_row_found_not_scatter_nor_wood():
+    from lidar_explorer.analysis import trees
+    rng = np.random.default_rng(1)
+    t = np.arange(0, 150, 9.0)
+    rx, ry = 1000 + t * 0.8, 1000 + t * 0.6 + rng.normal(0, 0.8, t.size)   # linde de 15 árboles
+    sx, sy = rng.uniform(1300, 1700, 60), rng.uniform(1300, 1700, 60)       # dispersos
+    al = trees.alignments(np.r_[rx, sx], np.r_[ry, sy])
+    assert len(al) == 1 and len(al[0]["idx"]) >= 12 and al[0]["length"] > 110
+
+
+def test_tree_history_old_gone_recent():
+    from lidar_explorer.analysis import trees
+    now = {"x": np.array([0.0, 100.0]), "y": np.array([0.0, 0.0])}
+    p1956 = {"x": np.array([1.5, 300.0]), "y": np.array([1.0, 0.0]), "r": np.array([3.0, 3.0])}
+    cls, years, gone = trees.history(now, {1956: p1956})
+    assert cls == ["viejo", "reciente"] and years[0] == "1956"
+    assert len(gone["x"]) == 1 and gone["x"][0] == 300.0
