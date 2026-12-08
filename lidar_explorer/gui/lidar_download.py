@@ -19,7 +19,7 @@ from PySide6.QtWebEngineCore import QWebEngineDownloadRequest, QWebEnginePage, Q
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget,
 )
 
 from ..geo import BBox, utm_epsg
@@ -34,6 +34,10 @@ SLOW_S = 90          # pasado este tiempo sin cargar, se ofrecen alternativas
 SEARCH_TIMEOUT_S = 20
 
 _profile: QWebEngineProfile | None = None
+
+# la página se puede usar en cuanto existen el buscador y su botón, aunque reCAPTCHA y
+# otros recursos de terceros sigan cargando (y retrasen o nunca den «carga terminada»)
+_JS_READY = "!!(document.getElementById('keySearch') && document.getElementById('bFiltroArchSerie'))"
 
 # lee los nombres de fichero de la tabla de resultados
 _JS_ROWS = r"""(() => JSON.stringify([...document.querySelectorAll('table tbody tr')].map(r => {
@@ -173,41 +177,42 @@ class LidarDownloadDialog(QDialog):
         row.addWidget(self.btn_done)
         ll.addLayout(row)
 
-        # ---------------- derecha: aviso de carga / web
-        self.stack = QStackedWidget()
-        wait = QWidget()
-        wl = QVBoxLayout(wait)
-        wl.addStretch(1)
+        # ---------------- derecha: web siempre visible, con un aviso encima mientras carga
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.banner = QWidget()
+        self.banner.setStyleSheet("background:#fff8e1")
+        bl = QHBoxLayout(self.banner)
+        bl.setContentsMargins(8, 4, 8, 4)
         self.lbl_wait = QLabel()
-        self.lbl_wait.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_wait.setWordWrap(True)
-        self.lbl_wait.setStyleSheet("font-size:16px;color:#444")
-        wl.addWidget(self.lbl_wait)
+        self.lbl_wait.setStyleSheet("font-size:13px;color:#5d4037")
+        bl.addWidget(self.lbl_wait, 1)
         self.slow_box = QWidget()
         sb = QHBoxLayout(self.slow_box)
-        sb.addStretch(1)
+        sb.setContentsMargins(0, 0, 0, 0)
         b_retry = QPushButton("⟳ Reintentar")
         b_retry.clicked.connect(self.load_series)
         sb.addWidget(b_retry)
         b_ext2 = QPushButton("Abrir en mi navegador")
         b_ext2.clicked.connect(self._open_external)
         sb.addWidget(b_ext2)
-        sb.addStretch(1)
         self.slow_box.hide()
-        wl.addWidget(self.slow_box)
-        wl.addStretch(2)
-        self.stack.addWidget(wait)
-        self.stack.addWidget(self.view)
+        bl.addWidget(self.slow_box)
+        rl.addWidget(self.banner)
+        rl.addWidget(self.view, 1)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
         lay.addWidget(left)
-        lay.addWidget(self.stack, 1)
+        lay.addWidget(right, 1)
 
         self.view.loadFinished.connect(self._load_done)
         self._t0 = time.time()
         self._wait_timer = QTimer(self, interval=1000, timeout=self._tick_wait)
         self._poll = QTimer(self, interval=1000, timeout=self._poll_search)
+        self._ready = QTimer(self, interval=1000, timeout=self._check_ready)
         self.refresh_sheets()
         self.load_series()
         nxt = self._next_missing()
@@ -282,37 +287,49 @@ class LidarDownloadDialog(QDialog):
         self._poll.stop()
         self._t0 = time.time()
         self.slow_box.hide()
-        self.stack.setCurrentIndex(0)
+        self.banner.show()
         self._tick_wait()
         self._wait_timer.start()
+        self._ready.start()
         self.view.load(QUrl(SERIES[self.series][1]))
 
     def _tick_wait(self):
         s = int(time.time() - self._t0)
-        msg = (f"Cargando la web oficial del CNIG… {s} s<br><small>Suele tardar entre 10 y 40 "
-               "segundos: es una página muy pesada.</small>")
+        msg = (f"Cargando la web oficial del CNIG… {s} s. Es lenta: en cuanto aparezca su "
+               "buscador, busco la hoja yo solo.")
         if s >= SLOW_S:
-            msg = ("La web del CNIG está tardando demasiado.<br><small>Puede estar caída o ir muy "
-                   "lenta. Prueba a reintentar o ábrela en tu navegador.</small>")
+            msg = ("La web del CNIG está tardando demasiado: puede estar caída o ir muy lenta. "
+                   "Reintenta o ábrela en tu navegador.")
             self.slow_box.show()
         self.lbl_wait.setText(msg)
 
     def _load_done(self, ok: bool):
-        url = self.view.url().toString()
         if not ok and not self.loaded:
-            self.lbl_wait.setText("No se pudo abrir la web del CNIG.<br><small>Comprueba la "
-                                  "conexión a internet.</small>")
+            self.lbl_wait.setText("No se pudo abrir la web del CNIG. Comprueba la conexión a "
+                                  "internet y reintenta.")
             self.slow_box.show()
             self._wait_timer.stop()
             return
-        if "cobertura" not in url:
+        self._check_ready()
+
+    def _check_ready(self):
+        if self.loaded:
+            self._ready.stop()
+            return
+        if "cobertura" not in self.view.url().toString():
             return   # otra página dentro del CNIG (licencia, detalle…)
+        self.view.page().runJavaScript(_JS_READY, 0, self._ready_result)
+
+    def _ready_result(self, ok):
+        if not ok or self.loaded:
+            return
         self.loaded = True
+        self._ready.stop()
         self._wait_timer.stop()
-        self.stack.setCurrentIndex(1)
+        self.banner.hide()
         if self.pending:
             k, self.pending = self.pending, None
-            QTimer.singleShot(1500, lambda: self.search(k))
+            QTimer.singleShot(800, lambda: self.search(k))
 
     def search(self, key: str | None):
         if not key:
@@ -429,6 +446,7 @@ class LidarDownloadDialog(QDialog):
     def done(self, r):  # noqa: D401 - desconecta al cerrar
         self._poll.stop()
         self._wait_timer.stop()
+        self._ready.stop()
         try:
             cnig_profile().downloadRequested.disconnect(self._on_download)
         except (RuntimeError, TypeError):
