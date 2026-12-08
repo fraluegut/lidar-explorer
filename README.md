@@ -77,9 +77,6 @@ cd lidar-explorer
 Sin git: en la página del repositorio pulsa **Code → Download ZIP**, descomprímelo y abre
 una terminal dentro de la carpeta `lidar-explorer`.
 
-> El repositorio es privado: tu cuenta de GitHub necesita acceso. Si `git clone` pide
-> usuario y contraseña, usa `gh auth login` (GitHub CLI) o descarga el ZIP desde la web.
-
 ### Paso 3: abrir el programa
 
 ```bash
