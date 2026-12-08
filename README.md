@@ -15,10 +15,23 @@ Esquema: [docs/flujo.txt](docs/flujo.txt).
 
 ## Instalación
 
-Requiere Python 3.10+.
+Requiere Python 3.10+. Lo más cómodo es [uv](https://docs.astral.sh/uv/), que crea el
+entorno e instala todo en el primer `uv run`:
 
 ```bash
 git clone <este repo> && cd lidar-explorer
+uv run lidar-explorer                 # la aplicación
+uv run lidar-explorer ruta/resultado  # abriendo un resultado anterior
+uv run lidar-explorer-cli --help      # análisis sin interfaz
+uv run pytest                         # tests
+```
+
+Como root (p. ej. en WSL) Chromium no arranca con su sandbox; si aceptas el riesgo:
+`QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox uv run lidar-explorer`.
+
+Sin uv:
+
+```bash
 python -m venv .venv
 # Linux
 .venv/bin/pip install -e .
@@ -31,8 +44,8 @@ python -m venv .venv
 Ejecutable autónomo (sin Python instalado): `scripts/build_windows.bat` o `scripts/build_linux.sh`
 (PyInstaller; genera `dist/LidarExplorer/`).
 
-En **WSL2** usa `scripts/lanzar_wsl.sh [carpeta]` (X11 + render por software; la GPU
-virtual de WSLg hace abortar el visor).
+En **WSL2** la aplicación se detecta sola y fuerza X11 + render por software (la GPU
+virtual de WSLg hace abortar el visor); `scripts/lanzar_wsl.sh` sigue sirviendo sin uv.
 
 ### LiDAR de máximo detalle (PNOA)
 
@@ -258,7 +271,7 @@ lidar_explorer/
 tests/                 pruebas con MDT, nube LAZ e imágenes sintéticas
 ```
 
-Tests: `pip install pytest && pytest`.
+Tests: `uv run pytest` (o `pip install pytest && pytest`).
 
 ## Ideas para seguir
 

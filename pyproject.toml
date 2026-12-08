@@ -15,6 +15,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest", "pyinstaller"]
 
+[dependency-groups]
+dev = ["pytest", "pyinstaller"]
+
 [project.scripts]
 lidar-explorer-cli = "lidar_explorer.cli:main"
 

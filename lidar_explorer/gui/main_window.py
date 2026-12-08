@@ -783,8 +783,39 @@ class MainWindow(QMainWindow):
         ev.accept()
 
 
+def _is_wsl() -> bool:
+    try:
+        return "microsoft" in Path("/proc/version").read_text().lower()
+    except OSError:
+        return False
+
+
+def _prepare_env():
+    """Entorno de QtWebEngine. En WSL2/WSLg la GPU virtual hace abortar al visor:
+    se fuerza X11, OpenGL por software y WebGL con SwiftShader (lo mismo que
+    scripts/lanzar_wsl.sh), salvo que el usuario ya haya fijado esas variables."""
+    flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    if _is_wsl():
+        os.environ.setdefault("QTWEBENGINE_FORCE_USE_GBM", "0")
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        for f in ("--use-angle=swiftshader", "--enable-unsafe-swiftshader"):
+            if f not in flags:
+                flags += " " + f
+    elif "--ignore-gpu-blocklist" not in flags:
+        flags += " --ignore-gpu-blocklist"
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = flags.strip()
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in flags:
+        # Chromium se niega a arrancar como root con su sandbox: no lo desactivamos por
+        # nuestra cuenta, se avisa de cómo hacerlo si se acepta el riesgo
+        print("Ejecutas como root: el visor (Chromium) no arranca como root con su sandbox.\n"
+              "Mejor: lánzalo con un usuario normal. O, aceptando el riesgo, añade tú --no-sandbox:\n"
+              "  QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox uv run lidar-explorer", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--ignore-gpu-blocklist")
+    _prepare_env()
     from PySide6.QtWidgets import QApplication
 
     app = QApplication(sys.argv)
