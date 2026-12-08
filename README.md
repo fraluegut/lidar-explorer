@@ -90,7 +90,7 @@ En el panel izquierdo solo quedan la zona, la fuente del MDT y tres controles de
 
 ### Estudio de relieve (en vivo)
 
-Panel oscuro a la izquierda al abrir un resultado. Funciona como un DStretch para el terreno:
+Pestaña **Relieve** del panel lateral (el mapa queda libre; fuera de la app, en navegador, es un panel flotante). Funciona como un DStretch para el terreno:
 sombreados, pendiente y mezclas se recalculan en la GPU a partir del MDT real, así que mover
 una barra se ve al instante.
 
@@ -222,6 +222,7 @@ lidar_explorer/
     report.py          informe HTML
   gui/
     main_window.py     ventana Qt (PySide6), hilo de análisis, tabla de candidatos
+    relief_panel.py    pestaña «Relieve»: controles nativos del estudio (habla con lab.js)
     web/map.html       visor Leaflet: capas, fusión, cortinilla, selección, búsqueda
 tests/                 pruebas con MDT, nube LAZ e imágenes sintéticas
 ```

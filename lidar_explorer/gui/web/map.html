@@ -10,11 +10,12 @@
   html, body { height: 100%; margin: 0; font: 13px system-ui, sans-serif; }
   #map { position: absolute; inset: 0; }
   #panel {
-    position: absolute; top: 10px; right: 10px; z-index: 1000; width: 330px;
-    max-height: calc(100% - 40px); overflow: auto; background: rgba(255,255,255,.96);
+    position: absolute; top: 50px; right: 10px; z-index: 1000; width: 330px;
+    max-height: calc(100% - 80px); overflow: auto; background: rgba(255,255,255,.96);
     border-radius: 6px; box-shadow: 0 1px 6px rgba(0,0,0,.35); padding: 6px 8px;
   }
   #panel.collapsed .body { display: none; }
+  #panel.collapsed { width: auto; }
   #panel h3 { margin: 6px 0 2px; font-size: 12px; text-transform: uppercase; color: #555;
               border-bottom: 1px solid #ddd; cursor: pointer; user-select: none; }
   #panel h3.closed + .group { display: none; }
@@ -34,6 +35,7 @@
   #topbar .sep { width: 1px; background: rgba(0,0,0,.25); margin: 2px 2px; }
   #topbar button:disabled { opacity: .45; cursor: default; }
   body.maponly #lab, body.maponly #labHud { display: none !important; }
+  body.qtlab #lab { display: none !important; }
   #coords { position: absolute; bottom: 18px; left: 8px; z-index: 1000; background: rgba(255,255,255,.85);
             padding: 2px 6px; border-radius: 3px; font: 11px monospace; }
   #swipe { position: absolute; top: 0; bottom: 0; width: 4px; margin-left: -2px; background: #fff;
@@ -353,7 +355,8 @@ window.addProject = function (man) {
         state.features[p.id] = layer;
         const rows = Object.entries(p).filter(([k, v]) => v !== "" && v != null)
           .map(([k, v]) => `<tr><td><b>${k.replace(/_/g, " ")}</b></td><td>${v}</td></tr>`).join("");
-        layer.bindPopup(`<b>#${p.id} · ${p.tipo}</b><table style="font-size:12px">${rows}</table>`, { maxWidth: 360 });
+        layer.bindPopup(`<b>#${p.id} · ${p.tipo}</b><table style="font-size:12px">${rows}</table>`,
+                        { maxWidth: 360, autoPanPaddingTopLeft: L.point(leftPad() + 10, 90) });
         layer.on("click", () => py("onFeatureClicked", p.id));
       },
     });
@@ -367,9 +370,17 @@ window.addProject = function (man) {
   updateButtons();
   if (man.lab && window.addLab) window.addLab(man.lab, man.key, group);
 };
+// ancho que tapa el panel del estudio de relieve (si está abierto)
+function leftPad() {
+  const P = document.getElementById("lab");
+  if (!P || P.offsetParent === null || P.classList.contains("collapsed")) return 0;
+  return P.getBoundingClientRect().right;
+}
 window.flyToFeature = function (id) {
   const l = state.features[id]; if (!l) return;
-  map.fitBounds(l.getBounds(), { maxZoom: 19, padding: [80, 80] }); l.openPopup();
+  map.fitBounds(l.getBounds(), { maxZoom: 19, paddingTopLeft: [leftPad() + 40, 80],
+                                 paddingBottomRight: [80, 80] });
+  l.openPopup();
 };
 window.addLocalRaster = function (o) {
   const lyr = L.imageOverlay(o.url, o.bounds, { pane: "p_" + o.id });

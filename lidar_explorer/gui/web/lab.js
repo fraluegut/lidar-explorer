@@ -327,7 +327,9 @@ class Lab {
     this.rec = registerLayer(this.key + "_lab", "★ Estudio de relieve (en vivo)", this.group, this.layer,
                              { visible: true, z: 640, bounds: m.bounds, removable: true });
     this._buildPanel();
-    this.render();
+    if (IN_QT) py("labReady", JSON.stringify(labInfo(this)));
+    // vista inicial: VAT, la que más se lee de un vistazo (el sombreado solo queda plano en llano)
+    await this.applyPreset(PRESETS.find((p) => p.key === "2"));
   }
 
   _program(vs, fs) {
@@ -774,6 +776,7 @@ class Lab {
   syncUI() {
     if (!this.binds) return;
     for (const b of this.binds) b();
+    if (IN_QT) pushState(this);
     const hud = document.getElementById("labHud");
     hud.textContent = `☀ ${Math.round(this.st.az)}° / ${Math.round(this.st.alt)}°  Z×${this.st.z.toFixed(1)}`;
   }
@@ -868,6 +871,60 @@ function toggleHelp() {
   h.classList.toggle("show");
 }
 
+// ------------------------------------------------- puente con la pestaña Qt «Relieve»
+// Dentro de la app el panel HTML se oculta: lo maneja una pestaña nativa del panel lateral.
+const IN_QT = typeof qt !== "undefined";
+if (IN_QT) document.body.classList.add("qtlab");
+function labInfo(lab) {
+  const m = lab.meta;
+  const ok = (id) => !((id === "photo" && !m.photos.length) || (id === "lrm" && !m.lrm_radii.length) ||
+                       (["svf", "openpos", "openneg"].includes(id) && !lab.texs[id]));
+  return {
+    layers: LAYERS.filter((l) => ok(l.id)).map((l) => ({ id: l.id, name: l.name, hint: l.hint })),
+    blends: BLENDS.map((b) => BLEND_ES[b]), ds_modes: DS_MODES,
+    presets: PRESETS.map((p) => ({ key: p.key, name: p.name, desc: p.desc })),
+    photos: m.photos.map((p) => ({ id: p.id, name: p.name })), lrm_radii: m.lrm_radii,
+    info: `${m.width}×${m.height} px · ${m.res_m} m/px MDT · ${m.photos.length} fotos`,
+  };
+}
+function labState(lab) {
+  const st = lab.st, layers = {};
+  for (const l of LAYERS) { const s = st.layers[l.id]; layers[l.id] = { on: s.on, op: s.op, blend: s.blend, solo: s.solo }; }
+  return { az: st.az, alt: st.alt, z: st.z, bright: st.bright, contrast: st.contrast, gamma: st.gamma,
+           sat: st.sat, photo: st.photo, ds: st.ds, lrmR: st.lrmR, spin: !!lab.spin, layers,
+           solos: lab.effective().solos };
+}
+let _pushT = 0, _pushPending = null;
+function pushState(lab) {
+  // la luz girando renderiza 60 veces/s: a Qt le basta con ~10
+  const now = performance.now();
+  if (now - _pushT > 100) { _pushT = now; py("labState", JSON.stringify(labState(lab))); return; }
+  clearTimeout(_pushPending);
+  _pushPending = setTimeout(() => { _pushT = performance.now(); if (active === lab) py("labState", JSON.stringify(labState(lab))); }, 120);
+}
+window.labApi = {
+  set(key, v) {
+    if (!active) return;
+    const st = active.st;
+    if (key === "photo") { st.photo = v; active.dsCache = {}; active._setPhoto(v).then(() => active.changed()); return; }
+    if (key === "lrmR") { st.lrmR = +v; active._loadLrm(+v).then(() => active.changed()); return; }
+    if (key === "ds") active.dsCache = {};
+    st[key] = v; active.changed();
+  },
+  layer(id, key, v) {
+    if (!active) return;
+    const s = active.st.layers[id]; s[key] = v;
+    if (key === "op" || key === "blend") s.on = true;
+    active.selected = id; active.changed();
+  },
+  preset(k) { const pr = PRESETS.find((p) => p.key === k); if (active && pr) active.applyPreset(pr); },
+  solo(id, add) { if (active) active.solo(id, !!add); },
+  mix() { if (active) active.mix(); },
+  spin(on) { if (active) active.setSpin(!!on); },
+  exportImage() { if (active) active.exportImage(); },
+  help() { toggleHelp(); },
+};
+
 let active = null;
 window.addLab = async function (meta, key, group) {
   if (active && active.rec) removeLayer(active.rec.id);
@@ -883,6 +940,7 @@ window.removeLab = function (id) {
   P.innerHTML = ""; P.style.display = "none";
   document.getElementById("labHud").textContent = "";
   map.keyboard.enable();
+  if (IN_QT) py("labReady", "");
 };
 const typing = (e) => /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.type !== "range"
                        && e.target.type !== "checkbox";

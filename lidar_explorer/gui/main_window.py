@@ -39,6 +39,16 @@ class Bridge(QObject):
     message = Signal(str)
     imageExported = Signal(str, str)
     projectCleared = Signal()
+    labReadySig = Signal(str)
+    labStateSig = Signal(str)
+
+    @Slot(str)
+    def labReady(self, info):
+        self.labReadySig.emit(info)
+
+    @Slot(str)
+    def labState(self, st):
+        self.labStateSig.emit(st)
 
     @Slot()
     def onProjectCleared(self):
@@ -153,6 +163,8 @@ class MainWindow(QMainWindow):
         self.bridge.message.connect(self.log)
         self.bridge.imageExported.connect(self._save_lab_image)
         self.bridge.projectCleared.connect(self._on_project_cleared)
+        self.bridge.labReadySig.connect(self._on_lab_ready)
+        self.bridge.labStateSig.connect(self._on_lab_state)
         self.view.load(QUrl.fromLocalFile(str(WEB / "map.html")))
         self.setCentralWidget(self.view)
 
@@ -182,6 +194,10 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._analysis_tab(), "Análisis")
         tabs.addTab(self._candidates_tab(), "Candidatos")
+        from .relief_panel import ReliefPanel
+        self.relief = ReliefPanel(self.js)
+        self.relief_tab = tabs.addTab(self.relief, "Relieve")
+        tabs.setTabEnabled(self.relief_tab, False)
         self.tabs = tabs
         dock.setWidget(tabs)
         dock.setMinimumWidth(380)
@@ -623,6 +639,20 @@ class MainWindow(QMainWindow):
         self.btn_report.setEnabled(True)
         self.log(f"Resultados: {self.project_dir}")
 
+    def _on_lab_ready(self, info: str):
+        if info:
+            self.relief.build(json.loads(info))
+            self.tabs.setTabEnabled(self.relief_tab, True)
+        else:
+            self.relief._empty()
+            self.tabs.setTabEnabled(self.relief_tab, False)
+
+    def _on_lab_state(self, st: str):
+        try:
+            self.relief.update_state(json.loads(st))
+        except (ValueError, KeyError) as e:
+            self.log(f"⚠ Relieve: {e}")
+
     def _on_project_cleared(self):
         self.features = []
         self._fill_table()
@@ -651,6 +681,7 @@ class MainWindow(QMainWindow):
                 it.setData(Qt.ItemDataRole.DisplayRole, v if isinstance(v, (int, float)) else str(v))
                 self.table.setItem(r, c, it)
         self.table.setSortingEnabled(True)
+        self.table.sortItems(3, Qt.SortOrder.DescendingOrder)
 
     def _row_selected(self):
         rows = self.table.selectionModel().selectedRows()
