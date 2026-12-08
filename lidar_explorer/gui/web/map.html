@@ -36,6 +36,20 @@
   #topbar button:disabled { opacity: .45; cursor: default; }
   body.maponly #lab, body.maponly #labHud { display: none !important; }
   body.qtlab #lab { display: none !important; }
+  #selBox { display: none; position: absolute; top: 52px; left: 50%; transform: translateX(-50%);
+    z-index: 1000; align-items: center; gap: 10px; padding: 5px 8px 5px 12px; border-radius: 6px;
+    background: rgba(255,255,255,.95); box-shadow: 0 1px 5px rgba(0,0,0,.35); font-size: 13px; }
+  #selBox.ok { border-left: 5px solid #2e7d32; }
+  #selBox.bad { border-left: 5px solid #c62828; }
+  #selBox.wait { border-left: 5px solid #999; }
+  #selBox button { padding: 4px 12px; border: 0; border-radius: 4px; color: #fff; cursor: pointer;
+    font-weight: bold; }
+  #selBox.ok button { background: #2e7d32; }
+  #selBox.bad button { background: #c62828; }
+  #selBox .x { cursor: pointer; color: #888; padding: 0 2px; }
+  body.maponly #selBox { display: none !important; }
+  .selh { background: #ffeb3b; border: 2px solid #333; border-radius: 2px; box-sizing: border-box; }
+  .selh-c { border-radius: 50%; font-size: 14px; line-height: 18px; text-align: center; color: #333; }
   #pathLegend { display: none; position: absolute; bottom: 40px; right: 10px; z-index: 1000;
     background: rgba(255,255,255,.93); border-radius: 6px; padding: 6px 10px; font-size: 12px;
     box-shadow: 0 1px 5px rgba(0,0,0,.3); }
@@ -124,6 +138,8 @@
 </div>
 <div id="coords"></div>
 <div id="pathLegend"></div>
+<div id="selBox"><span class="txt"></span><button onclick="py('onSelAction')"></button>
+  <span class="x" title="Ocultar la zona" onclick="clearSelection()">✕</span></div>
 <div id="lab"></div>
 <div id="labHud"></div>
 <div id="labToast"></div>
@@ -144,7 +160,7 @@
 const map = L.map("map", { zoomControl: true, preferCanvas: true }).setView([40.2, -3.7], 6);
 let bridge = null;
 const state = { base: null, layers: {}, z: 400, swipeId: null, swipeX: 0.5, selecting: false,
-                selRect: null, features: {}, featLayer: null };
+                selRect: null, features: {}, featLayer: null, handles: {}, sheetLayer: null };
 
 // ------------------------------------------------------------------ util
 function py(name, ...args) { if (bridge && bridge[name]) bridge[name](...args); }
@@ -471,8 +487,8 @@ function setSelecting(on) {
 btnSel.onclick = () => setSelecting(!state.selecting);
 window.setSelectionMode = setSelecting;
 map.on("mousedown", (e) => { if (!state.selecting) return; selStart = e.latlng;
-  if (state.selRect) map.removeLayer(state.selRect);
-  state.selRect = L.rectangle([selStart, selStart], { color: "#ffeb3b", weight: 2, fillOpacity: 0.05, dashArray: "6 4" }).addTo(map); });
+  window.clearSelection();
+  state.selRect = L.rectangle([selStart, selStart], { color: "#ffeb3b", weight: 2, fillOpacity: 0.05, dashArray: "6 4", pane: "selRect", renderer: selSvg.selRect, interactive: false }).addTo(map); });
 map.on("mousemove", (e) => {
   document.getElementById("coords").textContent = `${e.latlng.lat.toFixed(6)}, ${e.latlng.lng.toFixed(6)}  z${map.getZoom()}`;
   if (state.selecting && selStart) state.selRect.setBounds([selStart, e.latlng]);
@@ -485,8 +501,106 @@ map.on("mouseup", (e) => {
 });
 window.setBBox = function (w, s, e, n, notify) {
   if (state.selRect) map.removeLayer(state.selRect);
-  state.selRect = L.rectangle([[s, w], [n, e]], { color: "#ffeb3b", weight: 2, fillOpacity: 0.05, dashArray: "6 4", interactive: false }).addTo(map);
+  state.selRect = L.rectangle([[s, w], [n, e]], { color: "#ffeb3b", weight: 2.5, fillOpacity: 0, dashArray: "6 4", interactive: false, pane: "selRect", renderer: selSvg.selRect }).addTo(map);
+  makeHandles();
   if (notify) py("onBBox", w, s, e, n); else map.fitBounds([[s, w], [n, e]]);
+};
+
+// ------------------------------------------------------------ zona editable
+// Tiradores en esquinas y lados para agrandar/encoger hacia un lado, y en el centro para moverla.
+// Al soltar se avisa a Python, que responde con las hojas LiDAR (verde = ya las tienes).
+// la zona va por encima de cualquier resultado (relieve, estudio, candidatos)
+map.createPane("selSheets").style.zIndex = 690;
+map.createPane("selRect").style.zIndex = 695;
+map.createPane("selHandles").style.zIndex = 700;
+// SVG y no interactivos: no deben robar clics a los candidatos de debajo
+const selSvg = { selSheets: L.svg({ pane: "selSheets" }), selRect: L.svg({ pane: "selRect" }) };
+const HANDLES = [["nw", "nwse"], ["n", "ns"], ["ne", "nesw"], ["e", "ew"],
+                 ["se", "nwse"], ["s", "ns"], ["sw", "nesw"], ["w", "ew"], ["c", "move"]];
+function handlePos(b, k) {
+  const c = b.getCenter();
+  const lat = k.includes("n") ? b.getNorth() : k.includes("s") ? b.getSouth() : c.lat;
+  const lng = k.includes("w") ? b.getWest() : k.includes("e") ? b.getEast() : c.lng;
+  return [lat, lng];
+}
+function placeHandles() {
+  const b = state.selRect.getBounds();
+  for (const [k] of HANDLES) state.handles[k].setLatLng(handlePos(b, k));
+}
+function makeHandles() {
+  for (const m of Object.values(state.handles || {})) map.removeLayer(m);
+  state.handles = {};
+  if (!state.selRect) return;
+  for (const [k, cur] of HANDLES) {
+    const icon = L.divIcon({ className: "selh selh-" + (k === "c" ? "c" : "e"),
+                             html: k === "c" ? "✥" : "", iconSize: k === "c" ? [22, 22] : [12, 12] });
+    const m = L.marker([0, 0], { icon, draggable: true, pane: "selHandles", keyboard: false,
+                                 title: k === "c" ? "Mover la zona" : "Arrastra para agrandar o encoger" });
+    m.on("mouseover", () => { if (m._icon) m._icon.style.cursor = cur + (cur === "move" ? "" : "-resize"); });
+    m.on("dragstart", () => { state.dragB = state.selRect.getBounds(); state.dragFrom = m.getLatLng(); });
+    m.on("drag", () => {
+      const p = m.getLatLng(), b0 = state.dragB;
+      let s = b0.getSouth(), n = b0.getNorth(), w = b0.getWest(), e = b0.getEast();
+      if (k === "c") {
+        const dy = p.lat - state.dragFrom.lat, dx = p.lng - state.dragFrom.lng;
+        s += dy; n += dy; w += dx; e += dx;
+      } else {
+        if (k.includes("n")) n = Math.max(p.lat, s + 1e-4);
+        if (k.includes("s")) s = Math.min(p.lat, n - 1e-4);
+        if (k.includes("e")) e = Math.max(p.lng, w + 1e-4);
+        if (k.includes("w")) w = Math.min(p.lng, e - 1e-4);
+      }
+      state.selRect.setBounds([[s, w], [n, e]]);
+      for (const [j] of HANDLES) if (j !== k) state.handles[j].setLatLng(handlePos(state.selRect.getBounds(), j));
+      selBoxText(`${areaKm2(state.selRect.getBounds()).toFixed(2)} km² · suelta para comprobar hojas…`, "wait");
+    });
+    m.on("dragend", () => {
+      placeHandles();
+      const b = state.selRect.getBounds();
+      py("onBBox", b.getWest(), b.getSouth(), b.getEast(), b.getNorth());
+    });
+    m.addTo(map);
+    state.handles[k] = m;
+  }
+  placeHandles();
+}
+function areaKm2(b) {
+  const lat = b.getCenter().lat * Math.PI / 180;
+  return (b.getNorth() - b.getSouth()) * 111.32 * (b.getEast() - b.getWest()) * 111.32 * Math.cos(lat);
+}
+// hojas PNOA de 1×1 km: verde = en tu carpeta, rojo = falta descargarla
+function selBoxText(txt, kind, btn) {
+  const box = document.getElementById("selBox");
+  box.style.display = "flex";
+  box.className = kind || "";
+  box.querySelector(".txt").textContent = txt;
+  const b = box.querySelector("button");
+  b.style.display = btn ? "" : "none";
+  if (btn) b.textContent = btn;
+}
+window.setSelStatus = function (st) {
+  if (state.sheetLayer) map.removeLayer(state.sheetLayer);
+  state.sheetLayer = L.layerGroup();
+  for (const sh of st.sheets || []) {
+    const ring = sh.ring.map(([lng, lat]) => [lat, lng]);
+    L.polygon(ring, { color: sh.have ? "#43a047" : "#e53935", weight: 1.5, fillOpacity: sh.have ? 0.10 : 0.25,
+                      interactive: false, pane: "selSheets", renderer: selSvg.selSheets })
+      .addTo(state.sheetLayer);
+  }
+  state.sheetLayer.addTo(map);
+  if (state.selRect) state.selRect.bringToFront();
+  if (st.too_big) return selBoxText(`${st.text} · demasiado grande (máx. ${st.max} km²)`, "bad");
+  if (st.mode === "laz" && st.missing)
+    return selBoxText(st.text, "bad", `⬇ Descargar ${st.missing} hoja${st.missing > 1 ? "s" : ""}`);
+  selBoxText(st.text, "ok", "▶ Analizar");
+};
+window.clearSelection = function () {
+  for (const m of Object.values(state.handles || {})) map.removeLayer(m);
+  state.handles = {};
+  if (state.sheetLayer) map.removeLayer(state.sheetLayer);
+  if (state.selRect) map.removeLayer(state.selRect);
+  state.selRect = null;
+  document.getElementById("selBox").style.display = "none";
 };
 
 // ------------------------------------------------------------ search

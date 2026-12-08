@@ -368,3 +368,15 @@ def test_recent_works_mask_finds_new_building_not_field_tone():
     m = paths.recent_works_mask(old, new, np.ones((300, 300), bool), 1.0)
     assert m[130, 230] and m[100:160, 200:260].mean() > 0.8
     assert m[:, :150].mean() < 0.05
+
+
+def test_sheet_status_green_have_red_missing():
+    from lidar_explorer.sources import laz_catalog as lc
+    from pyproj import Transformer
+    epsg = 25830
+    t = lc.Tile("a.laz", 1, 0, epsg, 500000, 4600000, 501000, 4601000, 10_000_000)
+    tr = Transformer.from_crs(f"EPSG:{epsg}", "EPSG:4326", always_xy=True)
+    w, s = tr.transform(500200, 4600200)
+    e, n = tr.transform(501800, 4600800)
+    st = lc.sheet_status(BBox(w, s, e, n), [t], epsg)
+    assert {x["key"]: x["have"] for x in st} == {"500-4601": True, "501-4601": False}

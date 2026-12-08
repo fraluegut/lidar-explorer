@@ -212,3 +212,38 @@ def coverage(bbox: BBox, tiles: list[Tile], default_epsg: int) -> Coverage:
             hint = (f"{len(keys)} hoja(s) de 1×1 km, huso {str(default_epsg)[-2:]}: "
                     + " · ".join(keys))
     return Coverage(used, frac, dens, suggested_resolution(dens) if used else 1.0, hint)
+
+
+def sheet_status(bbox: BBox, tiles: list[Tile], epsg: int) -> list[dict]:
+    """Hojas PNOA de 1×1 km que tocan la zona y si ya están en la carpeta.
+
+    Cada hoja: clave «X-Y» (como en los nombres PNOA: X = km izquierdo, Y = km superior),
+    su contorno en lon/lat y ``have`` = la parte de la hoja que cae en la zona está cubierta
+    por hojas locales (≥ 98 %)."""
+    zone = _bbox_in(bbox, epsg)
+    polys = []
+    for t in dedupe(tiles):
+        te = t.epsg or epsg
+        if te == epsg:
+            polys.append(box(t.minx, t.miny, t.maxx, t.maxy))
+        else:
+            tr = Transformer.from_crs(f"EPSG:{te}", f"EPSG:{epsg}", always_xy=True)
+            xs, ys = tr.transform([t.minx, t.maxx, t.maxx, t.minx], [t.miny, t.miny, t.maxy, t.maxy])
+            polys.append(box(min(xs), min(ys), max(xs), max(ys)))
+    have_u = unary_union(polys) if polys else None
+    back = Transformer.from_crs(f"EPSG:{epsg}", "EPSG:4326", always_xy=True)
+    x0, y0, x1, y1 = zone.bounds
+    out = []
+    for yk in range(math.ceil(y1 / 1000) - 1, math.floor(y0 / 1000) - 1, -1):
+        for xk in range(math.floor(x0 / 1000), math.ceil(x1 / 1000)):
+            c = box(xk * 1000, yk * 1000, (xk + 1) * 1000, (yk + 1) * 1000)
+            need = c.intersection(zone)
+            if need.area < 1:
+                continue
+            got = have_u.intersection(need).area / need.area if have_u is not None else 0.0
+            xs = [xk * 1000, (xk + 1) * 1000, (xk + 1) * 1000, xk * 1000]
+            ys = [yk * 1000, yk * 1000, (yk + 1) * 1000, (yk + 1) * 1000]
+            lon, lat = back.transform(xs, ys)
+            out.append({"key": f"{xk}-{yk + 1}", "have": got >= 0.98, "frac": round(got, 3),
+                        "ring": [[round(a, 7), round(b, 7)] for a, b in zip(lon, lat)]})
+    return out

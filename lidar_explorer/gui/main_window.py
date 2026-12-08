@@ -34,6 +34,7 @@ def file_url(p: str | Path) -> str:
 # --------------------------------------------------------------------- bridge
 class Bridge(QObject):
     bboxSelected = Signal(float, float, float, float)
+    selAction = Signal()
     featureClicked = Signal(int)
     pageReady = Signal()
     message = Signal(str)
@@ -61,6 +62,10 @@ class Bridge(QObject):
     @Slot(float, float, float, float)
     def onBBox(self, w, s, e, n):
         self.bboxSelected.emit(w, s, e, n)
+
+    @Slot()
+    def onSelAction(self):
+        self.selAction.emit()
 
     @Slot(int)
     def onFeatureClicked(self, fid):
@@ -159,6 +164,7 @@ class MainWindow(QMainWindow):
         self.view.page().setWebChannel(self.channel)
         self.bridge.pageReady.connect(self._on_page_ready)
         self.bridge.bboxSelected.connect(self._on_bbox)
+        self.bridge.selAction.connect(self._sel_action)
         self.bridge.featureClicked.connect(self._select_feature_row)
         self.bridge.message.connect(self.log)
         self.bridge.imageExported.connect(self._save_lab_image)
@@ -493,8 +499,34 @@ class MainWindow(QMainWindow):
     def _extra_files(self) -> list[str]:
         return [self.files_list.item(i).text() for i in range(self.files_list.count())]
 
+    def _push_sel(self, sheets: list[dict] | None = None):
+        """Estado de la zona para el mapa: hojas verdes/rojas y botón Analizar/Descargar."""
+        if self.bbox is None:
+            return
+        area = self.bbox.area_km2()
+        st = {"area": round(area, 2), "too_big": area > config.MAX_AREA_KM2,
+              "max": config.MAX_AREA_KM2}
+        if sheets is None:
+            st.update(mode="online", sheets=[],
+                      text=f"{area:.2f} km² · {config.DEM_SOURCES[self.cb_dem.currentData()]}")
+        else:
+            miss = sum(1 for x in sheets if not x["have"])
+            st.update(mode="laz", sheets=sheets, missing=miss,
+                      text=f"{len(sheets) - miss}/{len(sheets)} hojas LiDAR · {area:.2f} km²")
+        self.js(f"setSelStatus({json.dumps(st)})")
+
+    def _sel_action(self):
+        if self.cb_dem.currentData() == "local_laz":
+            self._update_coverage()
+            if self.coverage is None or self.coverage.fraction < 0.98:
+                self.open_lidar_download()
+                return
+        self.tabs.setCurrentIndex(0)
+        self.run_analysis()
+
     def _update_coverage(self):
         if self.cb_dem.currentData() != "local_laz":
+            self._push_sel(None)
             return
         try:
             tiles = laz_catalog.scan(self.laz_dir(), self._extra_files())
@@ -505,8 +537,10 @@ class MainWindow(QMainWindow):
             self.coverage = None
             self.lbl_cov.setText(f"{len(tiles)} hojas LiDAR en la carpeta. Selecciona una zona.")
             return
-        cov = laz_catalog.coverage(self.bbox, tiles, utm_epsg(*self.bbox.center))
+        epsg = utm_epsg(*self.bbox.center)
+        cov = laz_catalog.coverage(self.bbox, tiles, epsg)
         self.coverage = cov
+        self._push_sel(laz_catalog.sheet_status(self.bbox, tiles, epsg))
         txt = cov.summary()
         if cov.tiles:
             mpx = self.bbox.area_km2() * 1e6 / cov.suggested_res ** 2 / 1e6

@@ -97,6 +97,12 @@ Sevilla y Jerez: MDT05 IGN, vuelo americano 1956, Interministerial y Nacional.
 
 ## Uso
 
+**Zona editable**: tras dibujar la zona, arrástrala por las esquinas o los lados para
+agrandarla o encogerla hacia un lado, o por el centro (✥) para moverla. Con LiDAR local se
+dibujan las hojas PNOA de 1×1 km: **verde** si ya están en tu carpeta, **rojo** si faltan.
+Arriba aparece «▶ Analizar» si está todo, o «⬇ Descargar N hojas» (abre el asistente del
+CNIG). Al descargar, las hojas pasan a verde solas.
+
 1. Busca un lugar (nombre o `lat, lon`) en la barra superior del mapa.
 2. **▭ Seleccionar zona** y arrastra un rectángulo (máx. 40 km²; lo razonable son 0,5–5 km²).
 3. Elige la fuente del MDT y las fotos históricas a comparar. **▶ Analizar zona**.
