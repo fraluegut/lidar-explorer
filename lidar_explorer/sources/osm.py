@@ -33,16 +33,13 @@ HALF_WIDTH = {
     "water": 15, "wetland": 10,   # franja de orilla (el interior ya es hueco sin suelo)
 }
 # Los caminos rurales (track/path) y las vías abandonadas NO se excluyen: pueden ser antiguos.
-_HW = "|".join(k for k in HALF_WIDTH if k not in ("rail", "light_rail", "narrow_gauge", "tram",
-                                                   "canal", "ditch", "drain", "building",
-                                                   "water", "wetland"))
 
 
 def _query(bbox: BBox) -> str:
     w, s, e, n = bbox.as_tuple()
     b = f"({s},{w},{n},{e})"
     return (f'[out:json][timeout:90];('
-            f'way["highway"~"^({_HW})$"]{b};'
+            f'way["highway"]{b};'  # todas: las pistas y sendas se muestran, no se excluyen
             f'way["railway"~"^(rail|light_rail|narrow_gauge|tram)$"]{b};'
             f'way["waterway"~"^(canal|ditch|drain)$"]{b};'
             f'way["building"]{b};'
@@ -126,3 +123,41 @@ def infrastructure_mask(elements: list[dict], grid: Grid) -> tuple[np.ndarray, d
     m = rasterize(shapes, out_shape=(grid.height, grid.width), transform=grid.transform,
                   fill=0, dtype="uint8", all_touched=True)
     return m.astype(bool), counts
+
+
+# Estilo de los caminos actuales en el visor
+_ROAD_GROUPS = [
+    ("carretera", "#0277bd", 3, ("motorway", "trunk", "primary", "secondary", "tertiary",
+                                 "motorway_link", "trunk_link", "primary_link", "secondary_link",
+                                 "tertiary_link")),
+    ("calle / camino asfaltado", "#29b6f6", 2, ("unclassified", "residential", "living_street",
+                                                "service")),
+    ("pista / camino rural", "#4fc3f7", 2, ("track",)),
+    ("senda", "#b3e5fc", 1, ("path", "footway", "bridleway", "cycleway", "steps")),
+]
+
+
+def paths_geojson(elements: list[dict]) -> list[dict]:
+    """Caminos y vías actuales de OSM como líneas GeoJSON (para mostrarlos)."""
+    feats = []
+    for el in elements:
+        t = el.get("tags", {})
+        hw, rw = t.get("highway"), t.get("railway")
+        pts = el.get("geometry") or []
+        if len(pts) < 2 or not (hw or rw in ("rail", "light_rail", "narrow_gauge", "tram",
+                                              "abandoned", "disused")):
+            continue
+        if rw:
+            grp, color, w = ("vía de tren" if rw not in ("abandoned", "disused")
+                             else "vía abandonada"), "#9e9e9e", 2
+        else:
+            grp, color, w = next(((g, c, w) for g, c, w, ks in _ROAD_GROUPS if hw in ks),
+                                 ("otro", "#bdbdbd", 1))
+        props = {"clase": "actual (OpenStreetMap)", "tipo": grp, "osm": hw or rw,
+                 "color": color, "weight": w}
+        for k in ("name", "tracktype", "surface"):
+            if k in t:
+                props[{"name": "nombre", "tracktype": "firme", "surface": "superficie"}[k]] = t[k]
+        feats.append({"type": "Feature", "properties": props, "geometry": {
+            "type": "LineString", "coordinates": [[round(q["lon"], 7), round(q["lat"], 7)] for q in pts]}})
+    return feats

@@ -16,7 +16,7 @@ from ..geo import BBox, Raster
 from ..render import colorize, write_web_overlay
 from ..sources.dem import get_dem
 from ..sources.imagery import fetch_wms
-from . import change, detect, terrain
+from . import change, detect, paths, terrain
 
 
 class Cancelled(Exception):
@@ -38,6 +38,8 @@ class AnalysisParams:
     max_candidates: int = 150         # solo los mejores; el resto va a descartados.geojson
     exclude_infrastructure: bool = True  # carreteras, vías, canales y edificios de OSM
     old_year: int = 1960              # lo visible en fotos anteriores pesa más
+    recent_after: int = 2005          # ignora obras posteriores a este año (0 = no)
+    detect_paths: bool = True         # caminos del relieve: actuales frente a antiguos
     min_area_m2: float = 20.0
     max_area_m2: float = 20000.0
     detect_rings: bool = True
@@ -78,6 +80,7 @@ class Pipeline:
         self._cancel = cancel or (lambda: False)
         self.overlays: list[Overlay] = []
         self.features: list[dict] = []
+        self.vectors: list[dict] = []
         self.log: list[str] = []
         self._frac = 0.0
 
@@ -189,12 +192,21 @@ class Pipeline:
             self.msg(f"  {drain.mean():.0%} de la zona queda excluida")
 
         infra = None
-        if p.exclude_infrastructure:
+        osm_paths: list[dict] = []
+        if p.exclude_infrastructure or p.detect_paths:
             self.msg("Infraestructura moderna de OpenStreetMap (carreteras, vías, canales, edificios)", 0.53)
             try:
                 from ..sources import osm
                 els = osm.fetch(self.bbox, self.out / "raster" / "osm.json")
+                osm_paths = osm.paths_geojson(els)
                 infra, counts = osm.infrastructure_mask(els, grid)
+                if not p.exclude_infrastructure:
+                    infra, counts = None, {}
+            except Exception as e:  # sin red u Overpass saturado: seguir sin este filtro
+                self.msg(f"  ⚠ OpenStreetMap no disponible ({type(e).__name__}): "
+                         "carreteras y vías no se filtran")
+                infra = None
+            if infra is not None:
                 if infra.any():
                     rgba = np.zeros(infra.shape + (4,), np.uint8)
                     rgba[infra] = (255, 140, 0, 110)
@@ -202,10 +214,6 @@ class Pipeline:
                                      rgba, grid, Raster(infra.astype(np.float32), grid))
                 desc = ", ".join(f"{v} {k}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
                 self.msg(f"  {infra.mean():.0%} de la zona ocupada ({desc or 'nada'})")
-            except Exception as e:  # sin red u Overpass saturado: seguir sin este filtro
-                self.msg(f"  ⚠ OpenStreetMap no disponible ({type(e).__name__}): "
-                         "carreteras y vías no se filtran")
-                infra = None
 
         # ---------------------------------------------------- detecciones relieve
         self.msg("Detectando anomalías del relieve", 0.55)
@@ -224,6 +232,12 @@ class Pipeline:
                      f"({sum(1 for f in encl if f['properties'].get('sigue_parcelario') == 'no')} "
                      "con orientación distinta del parcelario)")
             feats += encl
+        lidar_paths: list[dict] = []
+        if p.detect_paths:
+            self.msg("Buscando caminos en el relieve (hundidos o elevados)")
+            lidar_paths = detect.linear_paths(lrm, grid, exclude=drain)
+            self.msg(f"{len(lidar_paths)} tramos de camino, "
+                     f"{sum(f['properties']['longitud_m'] for f in lidar_paths) / 1000:.1f} km")
         if p.detect_rings:
             self.msg("Buscando estructuras circulares (Hough)")
             rings = detect.ring_structures(lrm, grid)
@@ -233,8 +247,13 @@ class Pipeline:
         # ---------------------------------------------------- imágenes históricas
         change_maps: dict[str, np.ndarray] = {}
         mark_maps: dict[str, np.ndarray] = {}
+        old_marks: dict[str, tuple[np.ndarray, int]] = {}
+        recent = None
+        ogrid = None
         layers = [l for l in p.historic_layers if l in config.OVERLAY_BY_ID]
-        if layers:
+        cut_id = (paths.pick_cutoff_layer(p.recent_after, config.OVERLAYS)
+                  if p.recent_after else None)
+        if layers or cut_id:
             ogrid = grid.with_res(p.ortho_res)
             # evita imágenes gigantes
             while ogrid.width * ogrid.height > 4500 ** 2:
@@ -242,6 +261,30 @@ class Pipeline:
             self.msg(f"Descargando ortofoto de referencia a {ogrid.res:g} m", 0.62)
             ref = fetch_wms(config.OVERLAY_BY_ID[p.reference_layer], ogrid, lambda m: self.msg(m))
             ref.save(self.out / "raster" / f"{p.reference_layer}.tif")
+            ref_name = "actual"
+            if cut_id:
+                # Corte temporal: lo construido después de la foto de corte no cuenta.
+                # Las fotos antiguas se comparan con la de corte (no con la actual) y lo
+                # que cambió desde entonces se enmascara.
+                cut = config.OVERLAY_BY_ID[cut_id]
+                self.msg(f"Ignorando obras posteriores a {p.recent_after}: "
+                         f"foto de corte {cut['name']}")
+                try:
+                    base = fetch_wms(cut, ogrid, lambda m: self.msg(m))
+                    v2 = base.meta["valid"] & ref.meta["valid"]
+                    if v2.mean() < 0.5:
+                        raise ValueError("sin cobertura suficiente")
+                    base.save(self.out / "raster" / f"{cut_id}.tif")
+                    recent = paths.recent_works_mask(base.data, ref.data, v2, ogrid.res)
+                    rgba = np.zeros(recent.shape + (4,), np.uint8)
+                    rgba[recent] = (220, 0, 80, 110)
+                    self.add_overlay("recientes", f"Obras posteriores a {cut['year']} (excluidas)",
+                                     "Cambios", rgba, ogrid, Raster(recent.astype(np.float32), ogrid))
+                    self.msg(f"  {recent.mean():.0%} de la zona cambió después de {cut['year']}")
+                    ref, ref_name = base, str(cut["year"])
+                except Exception as e:
+                    self.msg(f"  ⚠ {cut['name']}: {e}; se compara con la actual")
+                    recent = None
             n = len(layers)
             for i, lid in enumerate(layers):
                 lay = config.OVERLAY_BY_ID[lid]
@@ -256,14 +299,14 @@ class Pipeline:
                 if valid.mean() < 0.05:
                     self.msg(f"  {lay['name']}: sin cobertura en la zona")
                     continue
-                if lay["kind"] != "ortho":
+                if lay["kind"] != "ortho" or lid == cut_id:
                     continue
-                self.msg(f"  Comparando {lay['name']} con actual")
+                self.msg(f"  Comparando {lay['name']} con {ref_name}")
                 res_c = change.compare(old.data, ref.data, valid, ogrid.res)
                 ch = res_c["change"]
                 dy, dx = res_c["shift_px"]
                 self.msg(f"  desplazamiento corregido: {dx * ogrid.res:.1f} m E, {-dy * ogrid.res:.1f} m N")
-                self.add_overlay(f"change_{lid}", f"Cambios {lay['name']} → actual", "Cambios",
+                self.add_overlay(f"change_{lid}", f"Cambios {lay['name']} → {ref_name}", "Cambios",
                                  colorize(ch, "hot", 0, 1, alpha_from_value=True), ogrid,
                                  Raster(ch, ogrid), opacity=0.8)
                 marks = change.soil_crop_marks(change.to_gray(old.data), valid, ogrid.res)
@@ -271,17 +314,23 @@ class Pipeline:
                                  colorize(marks, "gray", symmetric=True), ogrid, Raster(marks, ogrid))
                 change_maps[lid] = ch
                 mark_maps[lid] = marks
+                if self._is_old(lid):
+                    old_marks[lid] = (marks, self._year(lid))
                 feats += detect.regions_from_map(
                     ch, ogrid, threshold=p.change_threshold, origin=f"Cambio {lay['name']}",
                     kind="cambio: elemento desaparecido/alterado", min_area_m2=100,
                     extra={"capa": lid})
 
+        if p.detect_paths:
+            self._paths(lidar_paths, osm_paths, grid, old_marks, ogrid, recent)
+
         discarded: list[dict] = []
-        for mask, why, thr in ((drain, "cauce/agua/sin suelo", 0.35),
-                               (infra, "infraestructura moderna (OSM)", 0.3)):
+        for mask, mgrid, why, thr in ((drain, grid, "cauce/agua/sin suelo", 0.35),
+                                      (infra, grid, "infraestructura moderna (OSM)", 0.3),
+                                      (recent, ogrid, f"obra posterior a {p.recent_after}", 0.3)):
             if mask is None or not feats:
                 continue
-            fr = detect.mask_fraction(feats, mask, grid)
+            fr = detect.mask_fraction(feats, mask, mgrid)
             keep, n0 = [], len(discarded)
             for f, v in zip(feats, fr):
                 # un recinto es un polígono grande que puede contener un arroyo o un camino;
@@ -407,6 +456,35 @@ class Pipeline:
             props["antes_1960"] = "; ".join(old_hits)
             props["score_total"] = round(props.get("score", 0) * (1 + bonus), 3)
 
+    def _paths(self, lidar_paths, osm_paths, grid, old_marks, ogrid, recent):
+        """Clasifica los caminos del relieve y guarda las capas vectoriales."""
+        if recent is not None and lidar_paths:
+            fr = detect.mask_fraction(lidar_paths, recent, ogrid)
+            n0 = len(lidar_paths)
+            lidar_paths = [f for f, v in zip(lidar_paths, fr) if v <= 0.4]
+            if n0 > len(lidar_paths):
+                self.msg(f"  {n0 - len(lidar_paths)} tramos de camino descartados: "
+                         f"obra posterior a {self.p.recent_after}")
+        paths.classify(lidar_paths, osm_paths, grid, old_marks, ogrid)
+        for cls, (color, _) in paths.CLASSES.items():
+            fs = [f for f in lidar_paths if f["properties"]["clase"] == cls]
+            km = sum(f["properties"]["longitud_m"] for f in fs) / 1000
+            self.msg(f"  Caminos {cls}: {len(fs)} tramos, {km:.1f} km")
+            slug = "caminos_" + "".join(c for c in cls.split()[0] if c.isalnum())
+            if cls.startswith("antiguo /"):
+                slug = "caminos_perdidos"
+            self._vector(slug, f"Caminos LiDAR: {cls}", color, fs, visible=not cls.startswith("actual"))
+        self._vector("osm_caminos", "Caminos y carreteras actuales (OSM)", "#29b6f6", osm_paths)
+
+    def _vector(self, vid: str, name: str, color: str, feats: list[dict], visible=False):
+        if not feats:
+            return
+        fn = f"{vid}.geojson"
+        (self.out / fn).write_text(json.dumps(
+            {"type": "FeatureCollection", "features": feats}, ensure_ascii=False))
+        self.vectors.append({"id": vid, "name": name, "group": "Caminos", "file": fn,
+                             "color": color, "visible": visible})
+
     def _year(self, lid: str) -> int:
         return int(config.OVERLAY_BY_ID.get(lid, {}).get("year") or 9999)
 
@@ -422,6 +500,7 @@ class Pipeline:
             "params": asdict(self.p),
             "overlays": [asdict(o) for o in self.overlays],
             "candidatos": "candidatos.geojson",
+            "vectors": self.vectors,
             "n_candidatos": len(self.features),
             "segundos": round(seconds, 1),
             "log": self.log,
@@ -448,6 +527,9 @@ def load_project(folder: str | Path) -> dict:
     except Exception as e:  # el estudio es opcional: no impide abrir el resultado
         man["lab"] = None
         man.setdefault("log", []).append(f"⚠ Estudio de relieve: {e}")
+    for v in man.get("vectors", []):
+        fp = folder / v["file"]
+        v["features"] = json.loads(fp.read_text())["features"] if fp.exists() else []
     gj = folder / man.get("candidatos", "candidatos.geojson")
     man["features"] = json.loads(gj.read_text())["features"] if gj.exists() else []
     return man

@@ -157,6 +157,7 @@ añadir **capas WMS personalizadas** (se recuerdan entre sesiones).
 ```bash
 python -m lidar_explorer.cli --bbox -2.452 41.806 -2.438 41.815 --name numancia
 python -m lidar_explorer.cli --bbox ... --dem local_laz --files PNOA_*.laz --res 0.5
+# --recent-after 2010 (corte de obras; 0 = no)   --no-paths (sin caminos)
 ```
 
 ## Fuentes de datos
@@ -227,6 +228,22 @@ En la carpeta de salida (`~/LidarExplorer/AAAAMMDD_HHMMSS_nombre/`):
   (≥ 4 m) de una linde o pared (1–2 m); las lindes estrechas dan la orientación del
   parcelario y el recinto que la sigue puntúa la mitad. 2 lados («L») puntúan poco, 3–4
   lados mucho. No se recortan por el máximo de candidatos.
+- **Caminos** (botón «〰 Caminos» o tecla **K**; leyenda con una casilla por clase):
+  franjas largas y estrechas del LRM (1,5–12 m de ancho, ≥ 60 m), hundidas (camino hondo,
+  cañada) o elevadas (calzada, terraplén), aunque se curven. Cada tramo se colorea:
+  - amarillo **actual**: coincide ≥ 60 % con un camino o carretera de OpenStreetMap;
+  - naranja **antiguo, visible en foto antigua**: no está en OSM y se distingue en una foto
+    anterior a 1960 (línea frente a bandas paralelas a 6–14 m, ≥ 1,2σ);
+  - morado **antiguo / perdido**: solo lo ve el relieve.
+  Los caminos de OSM se dibujan en azul para comparar. Capas `caminos_*.geojson` y
+  `osm_caminos.geojson`. Las lindes de parcela y los bordes de cantera también dan líneas
+  moradas: compara con la foto.
+- **Ignorar obras recientes** («Ignorar obras posteriores a», 2005 por defecto): se descarga la
+  ortofoto más reciente anterior a ese año (PNOA 2004, SIGPAC 2000…) y se compara con la
+  actual por color y textura a escala de 8 m; las manchas ≥ 1000 m² que cambiaron (naves,
+  balsas, canteras, desmontes) se excluyen de candidatos y caminos (capa «Obras posteriores
+  a …»). Además las fotos antiguas se comparan con esa foto de corte, no con la actual, para
+  que una obra reciente no cuente como «cambio». Al mínimo (1999) se desactiva.
 - **Recintos circulares**: transformada de Hough sobre bordes del LRM (radios 6–60 m).
 - **Cambios foto histórica → actual**: igualado de histograma, corregistro subpíxel por correlación
   de fase (corrige errores de georreferenciación de varios metros), mapa de disimilitud estructural (SSIM)

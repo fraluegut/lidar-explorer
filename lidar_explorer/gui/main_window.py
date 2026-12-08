@@ -287,6 +287,18 @@ class MainWindow(QMainWindow):
         self.ck_infra.setToolTip("Sus terraplenes y cunetas parecen muros y zanjas. Descarga de "
                                  "OpenStreetMap solo el rectángulo de la zona")
         ef.addRow(self.ck_infra)
+        self.sp_recent = QSpinBox(minimum=1999, maximum=2026, value=2005)
+        self.sp_recent.setSpecialValueText("no ignorar")
+        self.sp_recent.setToolTip(
+            "Compara la ortofoto de ese año con la actual y excluye lo que cambió después "
+            "(naves, balsas, desmontes, pistas nuevas). Las fotos antiguas se comparan con "
+            "la de ese año, no con la actual. El mínimo (1999) desactiva el corte.")
+        ef.addRow("Ignorar obras posteriores a:", self.sp_recent)
+        self.ck_paths = QCheckBox("Caminos: actuales, antiguos y perdidos", checked=True)
+        self.ck_paths.setToolTip("Busca caminos hundidos o elevados en el relieve y los colorea: "
+                                 "amarillo si siguen en uso (OSM), naranja si se ven en fotos "
+                                 "antiguas, morado si solo los ve el LiDAR")
+        ef.addRow(self.ck_paths)
         lay.addWidget(ess)
 
         self.btn_adv = QPushButton("▸ Opciones avanzadas")
@@ -563,6 +575,9 @@ class MainWindow(QMainWindow):
             sensitivity_sigma=self.sp_sigma.value(), min_area_m2=self.sp_minarea.value(),
             min_amplitude_m=self.sp_amp.value(), exclude_drainage=self.ck_drain.isChecked(),
             max_candidates=self.sp_maxc.value(), exclude_infrastructure=self.ck_infra.isChecked(),
+            recent_after=(0 if self.sp_recent.value() == self.sp_recent.minimum()
+                          else self.sp_recent.value()),
+            detect_paths=self.ck_paths.isChecked(),
             max_area_m2=self.sp_maxarea.value(), detect_rings=self.ck_rings.isChecked(),
             historic_layers=hist, ortho_res=self.sp_ortho.value(),
             change_threshold=self.sp_change.value(), name=self.ed_name.text().strip(),

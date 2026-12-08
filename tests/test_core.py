@@ -313,3 +313,58 @@ def test_rectilinear_enclosure_found_and_parcels_ranked_lower():
     # las parcelas (estrechas y alineadas con el parcelario) no deben superarlo
     for f in feats[1:]:
         assert f["properties"]["score"] < top["score"]
+
+
+def _hollow_way_dem(n=600, seed=0):
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    dem = 200 + 0.02 * xx + np.random.default_rng(seed).normal(0, 0.03, (n, n))
+    cx = 300 + 60 * np.sin(yy / 70)
+    dem -= 0.8 * np.exp(-((xx - cx) / 2.2) ** 2)          # camino hondo sinuoso, 5 m
+    dem += np.clip(1 - (np.hypot(xx - 120, yy - 120) / 8) ** 2, 0, None)  # túmulo
+    g = Grid(CRS.from_epsg(25830), from_origin(500000, 4600600, 1.0, 1.0), n, n)
+    return dem.astype(np.float32), g, cx
+
+
+def test_linear_paths_finds_hollow_way_not_mound():
+    dem, g, _ = _hollow_way_dem()
+    f = detect.linear_paths(terrain.local_relief_model(dem, 1.0, 15), g)
+    assert len(f) == 1
+    p = f[0]["properties"]
+    assert p["perfil"] == "hundido" and p["longitud_m"] > 500 and 3 < p["anchura_m"] < 9
+
+
+def test_paths_classified_against_osm():
+    from lidar_explorer.analysis import paths
+    from pyproj import Transformer
+    dem, g, cx = _hollow_way_dem()
+    f = detect.linear_paths(terrain.local_relief_model(dem, 1.0, 15), g)
+    tr = Transformer.from_crs(g.crs, "EPSG:4326", always_xy=True)
+    rows = np.arange(0, 600, 10)
+    lon, lat = tr.transform(500000 + cx[rows, 0] + 0.5, 4600600 - rows - 0.5)
+    osm_way = {"type": "Feature", "properties": {},
+               "geometry": {"type": "LineString", "coordinates": list(map(list, zip(lon, lat)))}}
+    paths.classify(f, [osm_way], g, {}, None)
+    assert f[0]["properties"]["clase"] == "actual"
+    paths.classify(f, [], g, {}, None)
+    assert f[0]["properties"]["clase"].startswith("antiguo / perdido")
+
+
+def test_pick_cutoff_layer():
+    from lidar_explorer import config
+    from lidar_explorer.analysis import paths
+    assert paths.pick_cutoff_layer(2005, config.OVERLAYS) == "pnoa2004"
+    assert paths.pick_cutoff_layer(2003, config.OVERLAYS) == "sigpac"
+    assert paths.pick_cutoff_layer(1900, config.OVERLAYS) is None
+
+
+def test_recent_works_mask_finds_new_building_not_field_tone():
+    from lidar_explorer.analysis import paths
+    rng = np.random.default_rng(1)
+    old = rng.integers(90, 110, (3, 300, 300)).astype(np.uint8)
+    old[1] += 30                                   # campo verde
+    new = old.copy()
+    new[:, :, :150] = (new[:, :, :150] * 1.1).astype(np.uint8)   # otra cosecha: cambia el tono
+    new[:, 100:160, 200:260] = 240                 # nave nueva (60 x 60 m)
+    m = paths.recent_works_mask(old, new, np.ones((300, 300), bool), 1.0)
+    assert m[130, 230] and m[100:160, 200:260].mean() > 0.8
+    assert m[:, :150].mean() < 0.05

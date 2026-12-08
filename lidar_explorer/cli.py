@@ -29,11 +29,15 @@ def main(argv=None):
                         o["id"] for o in config.OVERLAYS if o["kind"] == "ortho"))
     ap.add_argument("--ortho-res", type=float, default=1.0)
     ap.add_argument("--no-rings", action="store_true")
+    ap.add_argument("--recent-after", type=int, default=2005,
+                    help="ignora obras posteriores a este año (0 = no)")
+    ap.add_argument("--no-paths", action="store_true", help="no buscar caminos")
     a = ap.parse_args(argv)
     params = AnalysisParams(
         dem_source=a.dem, dem_files=a.files, dem_res=a.res, lrm_radius_m=a.lrm,
         svf_radius_m=a.svf, sensitivity_sigma=a.sigma, historic_layers=a.historic,
-        ortho_res=a.ortho_res, detect_rings=not a.no_rings, name=a.name)
+        ortho_res=a.ortho_res, detect_rings=not a.no_rings, name=a.name,
+        recent_after=a.recent_after, detect_paths=not a.no_paths)
     pl = Pipeline(BBox(*a.bbox), params, a.out)
     man = pl.run()
     print(f"\nResultados en: {pl.out}\nInforme: {pl.out / 'informe.html'}")

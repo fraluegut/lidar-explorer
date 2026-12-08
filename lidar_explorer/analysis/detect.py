@@ -422,3 +422,94 @@ def rectilinear_enclosures(lrm: np.ndarray, grid: Grid, *, min_side_m: float = 6
         if all(hull.intersection(h).area < 0.5 * min(hull.area, h.area) for h, _ in kept):
             kept.append((hull, f))
     return [f for _, f in kept]
+
+
+# ------------------------------------------------------------------- caminos
+def _skeleton_lines(sk: np.ndarray):
+    """Esqueleto (bool) → MultiLineString en coordenadas de píxel (x=col, y=fila)."""
+    from shapely.geometry import MultiLineString
+    from shapely.ops import linemerge
+
+    rr, cc = np.nonzero(sk)
+    idx = {(r, c) for r, c in zip(rr.tolist(), cc.tolist())}
+    segs = []
+    for r, c in idx:
+        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            if (r + dr, c + dc) in idx:
+                # diagonal solo si no hay ya un camino en L (evita triángulos)
+                if dr and dc and ((r + dr, c) in idx or (r, c + dc) in idx):
+                    continue
+                segs.append(((c, r), (c + dc, r + dr)))
+    if not segs:
+        return None
+    return linemerge(MultiLineString(segs))
+
+
+def linear_paths(lrm: np.ndarray, grid: Grid, *, min_len_m: float = 60.0,
+                 width_m: tuple[float, float] = (1.5, 12.0), k_sigma: float = 1.5,
+                 exclude: np.ndarray | None = None, halo_m: float = 15.0,
+                 min_amp_m: float = 0.15) -> list[dict]:
+    """Caminos en el relieve: franjas largas y estrechas, hundidas (camino hondo, cañada
+    encajada) o elevadas (calzada, terraplén), que pueden curvarse.
+
+    Devuelve líneas (eje del camino) con su longitud, anchura y si es hundido o elevado.
+    La clase (actual / antiguo) la pone el análisis comparando con OSM y fotos antiguas."""
+    res = grid.res
+    sm = ndimage.gaussian_filter(lrm, max(1.0, 1.0 / res))
+    sig = robust_sigma(sm)
+    size = 2 * max(1, int(halo_m / res)) + 1
+    peak = {sg: ndimage.maximum_filter(np.clip(sm * sg, 0, None), size=size) for sg in (1, -1)}
+    tr = Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True)
+    feats = []
+    for sign in (-1, 1):
+        m = (sm * sign > k_sigma * sig) & (sm * sign > 0.5 * peak[-sign])
+        if exclude is not None:
+            m &= ~exclude
+        m = ndimage.binary_opening(m, structure=morphology.disk(1))
+        half = ndimage.distance_transform_edt(m) * res
+        lab = measure.label(m, connectivity=2)
+        for rp in measure.regionprops(lab):
+            if rp.area * res * res < min_len_m * width_m[0]:
+                continue
+            r0, c0, r1, c1 = rp.bbox
+            sub = rp.image
+            sk = morphology.skeletonize(sub)
+            n_sk = int(sk.sum())
+            length = n_sk * res
+            if length < min_len_m:
+                continue
+            width = float(2 * np.median(half[r0:r1, c0:c1][sk]))
+            if not (width_m[0] <= width <= width_m[1]):
+                continue
+            # alargado: mucho más largo que ancho (no una mancha con esqueleto ramificado)
+            if length < 6 * width or rp.area * res * res > 1.6 * length * width:
+                continue
+            ml = _skeleton_lines(sk)
+            if ml is None:
+                continue
+            ml = ml.simplify(1.5)
+            lines = list(getattr(ml, "geoms", [ml]))
+            # un camino es una línea con pocas ramas; el ruido conectado es una red
+            if len(lines) > 1 + length / 80:
+                continue
+            if float(np.median(np.abs(sm[r0:r1, c0:c1][sk]))) < max(2.5 * sig, min_amp_m * 0.5):
+                continue
+            coords = []
+            for ln in lines:
+                if ln.length * res < 10:
+                    continue
+                xs = grid.transform.c + (np.asarray(ln.coords)[:, 0] + c0 + 0.5) * res
+                ys = grid.transform.f - (np.asarray(ln.coords)[:, 1] + r0 + 0.5) * res
+                lon, lat = tr.transform(xs, ys)
+                coords.append([[round(float(a), 7), round(float(b), 7)] for a, b in zip(lon, lat)])
+            if not coords:
+                continue
+            amp = float(np.max(np.abs(lrm[r0:r1, c0:c1][sub])))
+            feats.append({"type": "Feature",
+                          "geometry": {"type": "MultiLineString", "coordinates": coords},
+                          "properties": {"origen": "LiDAR",
+                                         "perfil": "hundido" if sign < 0 else "elevado",
+                                         "longitud_m": round(length, 0),
+                                         "anchura_m": round(width, 1),
+                                         "amplitud_m": round(amp, 2)}})
+    return feats
