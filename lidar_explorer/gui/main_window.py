@@ -283,6 +283,10 @@ class MainWindow(QMainWindow):
         ef.addRow("Exigencia:", self.sp_sigma)
         ef.addRow("Máx. candidatos:", self.sp_maxc)
         ef.addRow(self.ck_drain)
+        self.ck_infra = QCheckBox("Ignorar carreteras, vías y edificios (OpenStreetMap)", checked=True)
+        self.ck_infra.setToolTip("Sus terraplenes y cunetas parecen muros y zanjas. Descarga de "
+                                 "OpenStreetMap solo el rectángulo de la zona")
+        ef.addRow(self.ck_infra)
         lay.addWidget(ess)
 
         self.btn_adv = QPushButton("▸ Opciones avanzadas")
@@ -383,7 +387,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.sp_minscore)
         lay.addLayout(top)
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["#", "Tipo", "Origen", "Score", "Área m²", "Apoyos"])
+        self.table.setHorizontalHeaderLabels(["#", "Tipo", "Score", "Antes de 1960", "Área m²", "Apoyos"])
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -558,7 +562,7 @@ class MainWindow(QMainWindow):
             svf_radius_m=self.sp_svf.value(), svf_dirs=self.sp_dirs.value(),
             sensitivity_sigma=self.sp_sigma.value(), min_area_m2=self.sp_minarea.value(),
             min_amplitude_m=self.sp_amp.value(), exclude_drainage=self.ck_drain.isChecked(),
-            max_candidates=self.sp_maxc.value(),
+            max_candidates=self.sp_maxc.value(), exclude_infrastructure=self.ck_infra.isChecked(),
             max_area_m2=self.sp_maxarea.value(), detect_rings=self.ck_rings.isChecked(),
             historic_layers=hist, ortho_res=self.sp_ortho.value(),
             change_threshold=self.sp_change.value(), name=self.ed_name.text().strip(),
@@ -674,14 +678,14 @@ class MainWindow(QMainWindow):
                 continue
             r = self.table.rowCount()
             self.table.insertRow(r)
-            vals = [p.get("id"), p.get("tipo"), p.get("origen"), p.get("score_total"),
+            vals = [p.get("id"), p.get("tipo"), p.get("score_total"), p.get("antes_1960", ""),
                     p.get("area_m2"), p.get("apoyos", "")]
             for c, v in enumerate(vals):
                 it = QTableWidgetItem()
                 it.setData(Qt.ItemDataRole.DisplayRole, v if isinstance(v, (int, float)) else str(v))
                 self.table.setItem(r, c, it)
         self.table.setSortingEnabled(True)
-        self.table.sortItems(3, Qt.SortOrder.DescendingOrder)
+        self.table.sortItems(2, Qt.SortOrder.DescendingOrder)
 
     def _row_selected(self):
         rows = self.table.selectionModel().selectedRows()

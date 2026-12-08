@@ -183,6 +183,10 @@ En la carpeta de salida (`~/LidarExplorer/AAAAMMDD_HHMMSS_nombre/`):
   En llano solo cuenta como cauce lo que está encajado ≥ 15 cm respecto a su entorno.
 - **Agua y huecos** (solo LAZ): zonas ≥ 150 m² sin ningún punto de suelo (el láser no
   vuelve del agua; edificios, vegetación cerrada) son MDT interpolado y se excluyen.
+- **Infraestructura moderna (OpenStreetMap)**: franja alrededor de carreteras (35 m autovía …
+  7 m servicio), vías de tren, canales y acequias, edificios y orillas de láminas de agua. Se
+  descarga solo el rectángulo de la zona (Overpass, con réplicas); sin red se avisa y se sigue.
+  Los caminos rurales y vías abandonadas **no** se excluyen: pueden ser antiguos.
 - **Líneas largas y rectas** (> 150 m): terraplenes de vía/carretera, linderos, acequias;
   se marcan como «probable infraestructura» y puntúan menos.
 - **Anomalías de relieve**: umbral robusto (k·σ por MAD, 2,5 por defecto) sobre el LRM, amplitud
@@ -196,7 +200,14 @@ En la carpeta de salida (`~/LidarExplorer/AAAAMMDD_HHMMSS_nombre/`):
   expresado como z-score robusto (resalta lo *anómalamente* distinto, no la rotación de cultivos).
 - **Realce de marcas** (cultivo/suelo/humedad) en cada foto histórica: diferencia de gaussianas 1,5–12 m.
 - **Fusión**: cada candidato LiDAR suma apoyos si coincide con cambio o marcas en fotos históricas
-  (`score_total = score × (1 + 0,25·nº apoyos)`). Se muestran los 150 mejores.
+  con **más peso para lo anterior a 1960**: `score_total = score × (1 + bonus)`, donde
+  - marcas en una foto anterior a 1960 (el candidato se distingue de un anillo de 3–10 m a
+    su alrededor; 1,5σ → 0, 3σ → +0,8): ya existía antes de la mecanización;
+  - algo que existía en la foto antigua y hoy no: +0,5;
+  - marcas en fotos posteriores: hasta +0,2; cambio foto→actual sobre un candidato LiDAR:
+    +0,1 (ambiguo: suele ser obra moderna).
+  La columna «Antes de 1960» de la tabla dice por qué. Se muestran los 150 mejores.
+  Ojo: en el vuelo de 1956 los árboles aislados también dan «marcas»; mira la foto.
 
 > Los candidatos son **hipótesis para revisar**, no yacimientos. Habrá muchos falsos positivos
 > (majanos, balsas, linderos, caminos recientes, artefactos del MDT). Ajusta *Sensibilidad*,

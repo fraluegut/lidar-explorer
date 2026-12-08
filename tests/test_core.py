@@ -258,3 +258,22 @@ def test_fill_gaps_smooth_has_no_facets():
     out = fill_gaps_smooth(a)
     assert np.isfinite(out).all()
     assert np.abs(out - true)[5:-5, 5:-5].max() < 0.05
+
+
+def test_osm_infrastructure_mask(grid):
+    from pyproj import Transformer
+    from lidar_explorer.sources import osm
+
+    tr = Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True)
+
+    def ll(x, y):
+        lon, lat = tr.transform(500000 + x, 4600400 - y)
+        return {"lon": lon, "lat": lat}
+    els = [
+        {"tags": {"railway": "rail"}, "geometry": [ll(0, 200), ll(400, 200)]},
+        {"tags": {"highway": "track"}, "geometry": [ll(200, 0), ll(200, 400)]},  # camino: se conserva
+    ]
+    m, counts = osm.infrastructure_mask(els, grid)
+    assert counts == {"rail": 1}
+    assert m[200, 50] and m[200 + 20, 50] and not m[200 + 40, 50]
+    assert not m[50, 200]

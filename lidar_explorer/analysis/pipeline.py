@@ -36,6 +36,8 @@ class AnalysisParams:
     exclude_drainage: bool = True     # descarta cauces, arroyos y vaguadas (y sus orillas)
     drainage_area_m2: float = 20_000  # área drenada a partir de la cual hay cauce
     max_candidates: int = 150         # solo los mejores; el resto va a descartados.geojson
+    exclude_infrastructure: bool = True  # carreteras, vías, canales y edificios de OSM
+    old_year: int = 1960              # lo visible en fotos anteriores pesa más
     min_area_m2: float = 20.0
     max_area_m2: float = 20000.0
     detect_rings: bool = True
@@ -185,6 +187,25 @@ class Pipeline:
                              rgba, grid, Raster(np.log10(acc + 1), grid))
             self.msg(f"  {drain.mean():.0%} de la zona queda excluida")
 
+        infra = None
+        if p.exclude_infrastructure:
+            self.msg("Infraestructura moderna de OpenStreetMap (carreteras, vías, canales, edificios)", 0.53)
+            try:
+                from ..sources import osm
+                els = osm.fetch(self.bbox, self.out / "raster" / "osm.json")
+                infra, counts = osm.infrastructure_mask(els, grid)
+                if infra.any():
+                    rgba = np.zeros(infra.shape + (4,), np.uint8)
+                    rgba[infra] = (255, 140, 0, 110)
+                    self.add_overlay("infra", "Infraestructura moderna OSM (excluida)", "LiDAR / relieve",
+                                     rgba, grid, Raster(infra.astype(np.float32), grid))
+                desc = ", ".join(f"{v} {k}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+                self.msg(f"  {infra.mean():.0%} de la zona ocupada ({desc or 'nada'})")
+            except Exception as e:  # sin red u Overpass saturado: seguir sin este filtro
+                self.msg(f"  ⚠ OpenStreetMap no disponible ({type(e).__name__}): "
+                         "carreteras y vías no se filtran")
+                infra = None
+
         # ---------------------------------------------------- detecciones relieve
         self.msg("Detectando anomalías del relieve", 0.55)
         feats = detect.relief_anomalies(lrm, grid, k_sigma=p.sensitivity_sigma,
@@ -245,16 +266,19 @@ class Pipeline:
                     extra={"capa": lid})
 
         discarded: list[dict] = []
-        if drain is not None and feats:
-            fr = detect.mask_fraction(feats, drain, grid)
-            keep = []
+        for mask, why, thr in ((drain, "cauce/agua/sin suelo", 0.35),
+                               (infra, "infraestructura moderna (OSM)", 0.3)):
+            if mask is None or not feats:
+                continue
+            fr = detect.mask_fraction(feats, mask, grid)
+            keep, n0 = [], len(discarded)
             for f, v in zip(feats, fr):
-                if v > 0.35:
-                    f["properties"]["descartado"] = f"cauce/agua/sin suelo ({v:.0%})"
+                if v > thr:
+                    f["properties"]["descartado"] = f"{why} ({v:.0%})"
                     discarded.append(f)
                 else:
                     keep.append(f)
-            self.msg(f"Descartados {len(discarded)} candidatos sobre cauces, agua o huecos")
+            self.msg(f"Descartados {len(discarded) - n0} candidatos: {why}")
             feats = keep
 
         # ---------------------------------------------------- fusión de evidencias
@@ -313,32 +337,63 @@ class Pipeline:
             if i % 200 == 0:
                 self.msg(f"Cruzando evidencias: {i}/{n} candidatos")
             props = f["properties"]
-            geom = stransform(tr, shape(f["geometry"])).buffer(ogrid.res * 2)
+            core = stransform(tr, shape(f["geometry"]))
+            geom = core.buffer(ogrid.res * 2)
+            outer = core.buffer(10 + ogrid.res * 2)   # anillo de comparación 3–10 m alrededor
+            hole = core.buffer(3)
             # solo el recuadro del candidato, no la imagen entera
-            win = from_bounds(*geom.bounds, transform=ogrid.transform)
+            win = from_bounds(*outer.bounds, transform=ogrid.transform)
             r0 = max(0, int(np.floor(win.row_off)))
             c0 = max(0, int(np.floor(win.col_off)))
             r1 = min(H, int(np.ceil(win.row_off + win.height)) + 1)
             c1 = min(W, int(np.ceil(win.col_off + win.width)) + 1)
             support = []
+            bonus = 0.0
+            old_hits = []
             if r1 > r0 and c1 > c0:
+                sh = (r1 - r0, c1 - c0)
+                t = ogrid.transform @ Affine.translation(c0, r0)
                 try:
-                    m = ~geometry_mask([geom], (r1 - r0, c1 - c0),
-                                       ogrid.transform * Affine.translation(c0, r0))
+                    m = ~geometry_mask([geom], sh, t)
+                    ring = ~geometry_mask([outer], sh, t) & geometry_mask([hole], sh, t)
                 except ValueError:
-                    m = np.zeros((r1 - r0, c1 - c0), bool)
+                    m = ring = np.zeros(sh, bool)
                 if m.any():
                     for lid, ch in change_maps.items():
                         v = float(np.mean(ch[r0:r1, c0:c1][m]))
                         if v > 0.35 and not props["origen"].startswith("Cambio"):
+                            # ambiguo: puede ser algo antiguo alterado… o una obra moderna
                             support.append(f"cambio {lid} ({v:.2f})")
+                            bonus += 0.1
+                if m.sum() >= 3 and ring.sum() >= 3:
                     for lid, mk in mark_maps.items():
-                        v = float(np.mean(np.abs(mk[r0:r1, c0:c1][m]))) / sigmas[lid]
-                        if v > 1.5:
+                        sub = mk[r0:r1, c0:c1]
+                        # marca = el candidato se distingue de su entorno inmediato en la foto
+                        # (no basta con que la foto tenga textura, eso pasa en cualquier campo)
+                        v = abs(float(sub[m].mean() - sub[ring].mean())) / sigmas[lid]
+                        w = float(np.clip((v - 1.5) / 1.5, 0, 1))
+                        if v >= 2.0:
                             support.append(f"marcas {lid} ({v:.1f}σ)")
+                        if self._is_old(lid):  # ya se veía antes de la mecanización
+                            bonus += 0.8 * w
+                            if v >= 2.0:
+                                old_hits.append(f"marcas en {self._year(lid)} ({v:.1f}σ)")
+                        else:
+                            bonus += 0.2 * w
+            if props["origen"].startswith("Cambio") and self._is_old(props.get("capa", "")):
+                # existía en la foto antigua y hoy ya no: lo más interesante de la comparación
+                bonus += 0.5
+                old_hits.append(f"existía en {self._year(props['capa'])}, hoy no")
             props["apoyos"] = ", ".join(support)
             props["n_fuentes"] = 1 + len(support)
-            props["score_total"] = round(props.get("score", 0) * (1 + 0.25 * len(support)), 3)
+            props["antes_1960"] = "; ".join(old_hits)
+            props["score_total"] = round(props.get("score", 0) * (1 + bonus), 3)
+
+    def _year(self, lid: str) -> int:
+        return int(config.OVERLAY_BY_ID.get(lid, {}).get("year") or 9999)
+
+    def _is_old(self, lid: str) -> bool:
+        return self._year(lid) < self.p.old_year
 
     def manifest(self, seconds: float = 0) -> dict:
         return {
