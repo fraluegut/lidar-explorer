@@ -559,7 +559,7 @@ class MainWindow(QMainWindow):
 
     def open_lidar_download(self):
         from .lidar_download import LidarDownloadDialog
-        dlg = LidarDownloadDialog(self.bbox, self.laz_dir(), self)
+        dlg = LidarDownloadDialog(self.bbox, self.laz_dir(), self, extra=self._extra_files())
         dlg.tilesChanged.connect(self._update_coverage)
         dlg.exec()
         self._update_coverage()

@@ -247,3 +247,41 @@ def sheet_status(bbox: BBox, tiles: list[Tile], epsg: int) -> list[dict]:
             out.append({"key": f"{xk}-{yk + 1}", "have": got >= 0.98, "frac": round(got, 3),
                         "ring": [[round(a, 7), round(b, 7)] for a, b in zip(lon, lat)]})
     return out
+
+
+def key_2c(key: str) -> str:
+    """Hoja de la 2ª cobertura PNOA (2×2 km, km pares) que contiene la hoja de 1×1 km ``key``.
+
+    Las claves son «X-Y» con X = km izquierdo e Y = km superior; en la 2ª cobertura los dos
+    son pares (p. ej. 765-4083 está dentro de 764-4084)."""
+    x, y = (int(v) for v in key.split("-"))
+    return f"{x - x % 2}-{y + y % 2}"
+
+
+def cnig_queries(key: str, huso: int, series: str) -> list[str]:
+    """Textos para el buscador de la web del CNIG, del más preciso al más general."""
+    if series == "2C":
+        return [key_2c(key)]
+    return [f"{key}-H{huso}", key]
+
+
+def best_cnig_row(names: list[str], key: str, huso: int, series: str) -> int:
+    """Índice de la fila que hay que descargar entre los resultados (-1 si ninguna).
+
+    3ª cobertura: la hoja de nuestro huso, y de sus versiones la NPC02 (la más reciente;
+    la NPC01 es la misma nube). 2ª cobertura: la versión RGB (la IRC es la misma nube con
+    color infrarrojo)."""
+    k = key_2c(key) if series == "2C" else key
+    best, score = -1, -1
+    for i, n in enumerate(names):
+        u = (n or "").upper().replace("_", "-")
+        if f"-{k}-" not in u:
+            continue
+        s = 1
+        if series == "3C":
+            s += 4 * (f"-H{huso}" in u) + 2 * ("NPC02" in u)
+        else:
+            s += 2 * ("RGB" in u)
+        if s > score:
+            best, score = i, s
+    return best

@@ -429,3 +429,15 @@ def test_tree_history_old_gone_recent():
     cls, years, gone = trees.history(now, {1956: p1956})
     assert cls == ["viejo", "reciente"] and years[0] == "1956"
     assert len(gone["x"]) == 1 and gone["x"][0] == 300.0
+
+
+def test_cnig_sheet_helpers():
+    from lidar_explorer.sources import laz_catalog as lc
+    assert lc.key_2c("765-4083") == "764-4084" and lc.key_2c("764-4082") == "764-4082"
+    assert lc.cnig_queries("765-4082", 29, "3C") == ["765-4082-H29", "765-4082"]
+    rows = ["PNOA-2024-AND-765-4082-H29-NPC01.laz", "PNOA-2024-AND-765-4082-H29-NPC02.LAZ",
+            "PNOA-2025-CYL-765-4082-H30-NPC02.LAZ", "PNOA-2024-AND-1765-4082-H29-NPC02.LAZ"]
+    assert lc.best_cnig_row(rows, "765-4082", 29, "3C") == 1
+    rows2 = ["PNOA-2020-AND-764-4084-ORT-CLA-IRC.LAZ", "PNOA-2020-AND-764-4084-ORT-CLA-RGB.LAZ"]
+    assert lc.best_cnig_row(rows2, "765-4083", 29, "2C") == 1
+    assert lc.best_cnig_row(rows2, "770-4083", 29, "2C") == -1

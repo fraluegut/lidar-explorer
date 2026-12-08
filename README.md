@@ -258,10 +258,21 @@ El MDT05 que se descarga solo es suficiente para lo grande, pero lo sutil (un t�
 
 1. En *Análisis*, fuente **LiDAR PNOA (nube LAZ)**.
 2. Marca la zona: las hojas que faltan salen en **rojo**.
-3. Pulsa **⬇ Descargar N hojas**. Se abre la web oficial del CNIG dentro del programa y
-   te dice qué hojas buscar (por ejemplo `765-4082`).
-4. Pulsa *descargar* en cada una (el CNIG pide captcha y aceptar la licencia).
-   Cada fichero se guarda solo en tu carpeta LiDAR y la hoja se pone **verde**.
+3. Pulsa **⬇ Descargar N hojas**. Se abre el asistente con la web oficial del CNIG.
+
+![Asistente de descarga: hojas de la zona y fila que hay que descargar](docs/img/07_descarga.jpg)
+
+4. El asistente busca solo la primera hoja que falta y **resalta en amarillo** la fila que
+   hay que descargar. Pulsa el icono **⬇** de esa fila (la primera vez, acepta la licencia).
+5. El fichero se guarda solo en tu carpeta LiDAR, la hoja se pone **verde** y el asistente
+   pasa a la siguiente. Cuando estén todas, pulsa **Listo**.
+
+Si una hoja aún no está publicada en la 3ª cobertura, el asistente la busca en la 2ª.
+La web del CNIG es lenta: puede tardar hasta un minuto en aparecer. Si no carga, usa
+**Abrir en mi navegador** y mueve después los `.laz` a la carpeta LiDAR.
+
+> El programa no descarga por su cuenta: el CNIG protege las descargas con captcha, así que
+> el clic en ⬇ lo das tú. El asistente solo te lleva a la fila correcta.
 
 | Cobertura PNOA | Puntos/m² | Detalle del relieve |
 |---|---|---|
